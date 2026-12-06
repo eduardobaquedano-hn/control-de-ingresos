@@ -1,0 +1,930 @@
+<script>
+/* Plataforma de Control de Ingresos MSPS — cliente (HTML Service).
+   Reglas: toda autorización ocurre en el servidor; el cliente solo oculta lo que el
+   rol no puede usar. Botones con bloqueo anti doble clic; respuestas tardías de
+   filtros antiguos se descartan por número de secuencia. */
+(function () {
+  'use strict';
+  var B = window.BOOT || {};
+  // Si el ticket llegó por GET (respaldo TICKET_POR_GET=SI), se retira de la URL visible del navegador.
+  try { if (window.google && google.script && google.script.url && google.script.history) google.script.url.getLocation(function (loc) { if (loc && loc.parameter && loc.parameter.ticket) google.script.history.replace(null, {}, ''); }); } catch (e) { /* entorno sin google.script.history */ }
+  var S = { boot: null, perm: {}, seq: 0, lastAct: Date.now(), expired: false, vistaActual: null, ultimoDash: null, filtrosActuales: null, cargadas: {} };
+  var MESES = ['Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio', 'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'];
+  var MODOS = { CIERRE_OFICIAL: 'Cierre oficial (Tesorería)', AVANCE_BI: 'Avance BI (provisional)', CONSOLIDADO: 'Consolidado disponible', REPORTE_UNICO: 'Reporte único seleccionado' };
+
+  // ------------------------------------------------------------------ utilidades
+  function $(s, r) { return (r || document).querySelector(s); }
+  function $$(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
+  function esc(s) { return String(s === null || s === undefined ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;'); }
+  function rid() { return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10); }
+  function fmtF(iso) { if (!iso) return 'N/D'; var p = String(iso).slice(0, 10).split('-'); return p.length === 3 ? p[2] + '/' + p[1] + '/' + p[0] : iso; }
+  function mesN(m) { return MESES[m - 1] || '—'; }
+  function toast(msg, ok) {
+    var t = document.createElement('div'); t.className = 'toast' + (ok ? ' ok' : ''); t.textContent = msg;
+    $('#toast').appendChild(t); setTimeout(function () { t.remove(); }, ok ? 4000 : 9000);
+  }
+  function modal(html) { $('#modalBox').innerHTML = html; $('#modal').classList.add('on'); var f = $('#modalBox input,#modalBox select,#modalBox textarea,#modalBox button'); if (f) f.focus(); }
+  function closeModal() { $('#modal').classList.remove('on'); $('#modalBox').innerHTML = ''; }
+  $('#modal').addEventListener('click', function (e) { if (e.target.id === 'modal' || e.target.hasAttribute('data-close')) closeModal(); });
+  document.addEventListener('keydown', function (e) { if (e.key === 'Escape') closeModal(); });
+  function can(p) { return !!S.perm[p]; }
+  function sign(s) { return s > 0 ? '<span class="sg up" aria-label="por encima">▲</span>' : s < 0 ? '<span class="sg dn" aria-label="por debajo">▼</span>' : ''; }
+  function skel(n) { var h = ''; for (var i = 0; i < (n || 4); i++) h += '<div class="skel" style="width:' + (60 + (i * 13) % 40) + '%"></div>'; return h; }
+
+  // ------------------------------------------------------------------ API
+  function api(name) {
+    var args = Array.prototype.slice.call(arguments, 1);
+    return new Promise(function (resolve, reject) {
+      if (S.expired) return reject({ codigo: 'SESION_EXPIRADA', mensaje: 'Sesión expirada.' });
+      google.script.run
+        .withSuccessHandler(function (r) {
+          if (!r) return reject({ codigo: 'SIN_RESPUESTA', mensaje: 'Sin respuesta del servidor.' });
+          if (r.ok) return resolve(r.data);
+          if (r.error.codigo === 'SESION_EXPIRADA' || r.error.codigo === 'SIN_IDENTIDAD') expired(r.error.mensaje);
+          reject(r.error);
+        })
+        .withFailureHandler(function (e) { reject({ codigo: 'RED', mensaje: 'No se pudo completar la solicitud: ' + (e && e.message ? e.message : e) }); })[name].apply(null, [B.token].concat(args));
+    });
+  }
+  function err(e) { toast((e && e.mensaje) || String(e)); }
+  /** Bloquea el botón mientras dura la operación (evita doble clic) y SIEMPRE lo libera. */
+  function busy(btn, fn) {
+    if (!btn || btn.disabled) return Promise.resolve();
+    btn.disabled = true; var old = btn.innerHTML; btn.innerHTML = '<span class="spin" aria-hidden="true"></span> ' + old;
+    var p;
+    try { p = Promise.resolve(fn()); } catch (e) { p = Promise.reject(e); }
+    return p.catch(err).then(function () { btn.disabled = false; btn.innerHTML = old; });
+  }
+  function pollJob(id, onUpdate) {
+    return new Promise(function (resolve) {
+      var tries = 0;
+      (function tick() {
+        api('api_estadoTrabajo', id).then(function (j) {
+          onUpdate && onUpdate(j);
+          if (['LISTO', 'ERROR', 'CANCELADO'].indexOf(j.estado) >= 0 || ++tries > 240) return resolve(j);
+          setTimeout(tick, j.estado === 'PENDIENTE' && j.error ? 15000 : 2500);
+        }).catch(function (e) { err(e); resolve(null); });
+      })();
+    });
+  }
+  function jobHtml(j) {
+    if (!j) return '';
+    var badge = j.estado === 'LISTO' ? 'ok' : j.estado === 'ERROR' ? 'err' : 'prov';
+    return '<div class="small"><span class="badge ' + badge + '">' + esc(j.estado) + '</span> ' + (j.paso && j.paso !== j.estado ? esc(j.paso) : '') + (j.error ? ' — <b>' + esc(j.error) + '</b>' : '') +
+      '<div class="progress" style="margin-top:6px"><span style="width:' + (j.progreso || 0) + '%"></span></div></div>';
+  }
+
+  // ------------------------------------------------------------------ sesión e inactividad
+  function expired(msg) {
+    if (S.expired) return; S.expired = true;
+    modal('<h3>Sesión finalizada</h3><p>' + esc(msg || 'Su sesión expiró.') + '</p><div class="actions">' +
+      (B.identidadUrl ? '<a class="btn pri" target="_top" href="' + esc(B.identidadUrl) + '">Ingresar nuevamente</a>' : '<span class="muted">Recargue la página para ingresar.</span>') + '</div>');
+  }
+  ['click', 'keydown', 'mousemove', 'touchstart', 'scroll'].forEach(function (ev) { document.addEventListener(ev, function () { S.lastAct = Date.now(); }, { passive: true }); });
+  var lastPing = Date.now();
+  setInterval(function () {
+    var idle = Date.now() - S.lastAct, lim = (B.inactividadMin || 30) * 60000;
+    if (idle > lim) return expired('Sesión cerrada por inactividad (' + (B.inactividadMin || 30) + ' min).');
+    if (idle < 5 * 60000 && Date.now() - lastPing > 4 * 60000) { lastPing = Date.now(); api('api_ping').catch(function () {}); }
+  }, 30000);
+  $('#btnSalir').addEventListener('click', function () {
+    var b = this;
+    busy(b, function () { return api('api_cerrarSesion').then(function () { S.expired = true; document.body.innerHTML = '<div style="padding:40px;font-family:Inter,Arial"><h2>Sesión cerrada</h2><p>Puede cerrar esta pestaña.</p></div>'; }); });
+  });
+
+  // ------------------------------------------------------------------ navegación
+  $('#menuBtn').addEventListener('click', function () { $('#nav').classList.toggle('open'); });
+  $$('#nav button').forEach(function (b) { b.addEventListener('click', function () { show(b.getAttribute('data-v')); $('#nav').classList.remove('open'); }); });
+  function show(v) {
+    $$('.view').forEach(function (s) { s.classList.add('hidden'); });
+    $('#v-' + v).classList.remove('hidden');
+    $$('#nav button').forEach(function (b) { b.classList.toggle('on', b.getAttribute('data-v') === v); });
+    S.vistaActual = v;
+    var fn = VIEWS[v]; if (fn) fn();
+    window.scrollTo(0, 0);
+  }
+
+  // ------------------------------------------------------------------ componentes de dashboard
+  var ROL_N = { ADMIN: 'Administrador', GERENTE: 'Gerente' };
+  function kpisHtml(k) {
+    return '<div class="kpis">' + k.map(function (x, i) {
+      return '<div class="kpi' + (i < 2 ? ' acc' : '') + '"><div class="k">' + esc(x.titulo) + '</div><div class="v" title="' + esc(x.valor) + '">' + (x.signo ? sign(x.signo) : '') + esc(x.valor) + '</div><div class="d">' + esc(x.detalle) + '</div>' + (x.nd ? '<div class="nd">' + esc(x.nd) + '</div>' : '') + '</div>';
+    }).join('') + '</div>';
+  }
+  function cmpTable(tab, cols) {
+    if (!tab) return '';
+    var rows = tab.filas.concat([tab.total]);
+    var h = '<div class="table-wrap"><table class="t"><thead><tr>' + cols.map(function (c) { return '<th scope="col">' + esc(c.t) + '</th>'; }).join('') + '</tr></thead><tbody>';
+    rows.forEach(function (r, i) {
+      h += '<tr' + (i === rows.length - 1 ? ' class="tot"' : '') + '>' + cols.map(function (c, j) {
+        var v = c.f(r), nd = v === 'N/D';
+        return '<td class="' + (j === 0 ? 'l' : '') + (nd ? ' nd' : '') + '"' + (nd && r.motivoND ? ' title="' + esc(r.motivoND) + '"' : '') + '>' + (c.s && !nd ? sign(r[c.s]) : '') + esc(v) + '</td>';
+      }).join('') + '</tr>';
+    });
+    h += '</tbody></table></div>';
+    var notes = [];
+    rows.forEach(function (r) { if (r.motivoND) notes.push(r.nombre + ': ' + r.motivoND); if (r.advertencia) notes.push(r.nombre + ': ' + r.advertencia); });
+    return h + (notes.length ? '<details class="notes-d"><summary class="small">Motivos de N/D y advertencias (' + notes.length + ')</summary><ul class="note">' + notes.map(function (n) { return '<li>' + esc(n) + '</li>'; }).join('') + '</ul></details>' : '');
+  }
+  var COLS_CMP = function (bT, aT) {
+    return [{ t: 'Unidad', f: function (r) { return r.nombre; } }, { t: bT, f: function (r) { return r.baseFmt; } }, { t: aT, f: function (r) { return r.actualFmt; } },
+      { t: 'Meta lograda', f: function (r) { return r.metaLogradaFmt; } }, { t: 'Variación', f: function (r) { return r.variacionFmt; } }, { t: 'Diferencia (L)', f: function (r) { return r.diferenciaFmt; }, s: 'signo' }];
+  };
+  var COLS_META = [{ t: 'Unidad', f: function (r) { return r.nombre; } }, { t: 'Meta anual (año anterior)', f: function (r) { return r.baseFmt; } }, { t: 'Acumulado', f: function (r) { return r.actualFmt; } },
+    { t: 'Avance', f: function (r) { return r.metaLogradaFmt; } }, { t: 'Acum − meta (L)', f: function (r) { return r.diferenciaFmt; }, s: 'signo' }, { t: 'Pendiente (L)', f: function (r) { return r.pendienteFmt; } }];
+  function covHtml(cov, titulo) {
+    if (!cov) return '';
+    return '<div style="margin:6px 0"><div class="small muted" style="margin-bottom:4px">' + esc(titulo) + '</div><div class="cov">' + cov.map(function (c) {
+      var cls = c.fuente === 'TESORERIA' ? 'T' : c.fuente === 'POWERBI' ? (c.parcial ? 'BI P' : 'BI') : '';
+      var lab = c.fuente === 'TESORERIA' ? 'Cierre' : c.fuente === 'POWERBI' ? (c.parcial ? 'BI avance' : 'BI') : 'Sin datos';
+      return '<div class="' + cls + '" title="' + esc(mesN(c.mes) + ': ' + c.etiqueta + (c.completo ? '' : ' (' + c.unidades + ' unidades)')) + '"><b>' + esc(mesN(c.mes).slice(0, 3)) + '</b>' + esc(lab) + (c.fuente && !c.completo ? ' ⚠' : '') + '</div>';
+    }).join('') + '</div></div>';
+  }
+  /** Chips cortos junto al resultado relevante (fuente/corte, referencia no contrastada, parcial). */
+  function chipsDe(tab) {
+    if (!tab) return '';
+    var c = [], refs = {};
+    tab.filas.concat([tab.total]).forEach(function (r) { if (r.baseOrigen && r.baseOrigen.indexOf('REFERENCIA') >= 0) refs[r.baseEtiqueta || 'Referencia'] = 1; });
+    Object.keys(refs).forEach(function (k) { c.push('<span class="badge prov" title="' + esc(k) + '">Base: referencia no contrastada</span>'); });
+    if (tab.parcial) c.push('<span class="badge prov" title="El periodo actual incluye un avance BI provisional frente a un cierre completo">Comparación parcial</span>');
+    if (tab.incompleto) c.push('<span class="badge err">Acumulado incompleto: faltan ' + esc((tab.mesesFaltantes || []).map(mesN).join(', ')) + '</span>');
+    return c.length ? '<div class="actions" style="margin:2px 0 8px">' + c.join('') + '</div>' : '';
+  }
+  function resumenFila(tab) { var t = tab.total; return 'Total ' + t.actualFmt + ' · base ' + t.baseFmt + ' · ' + t.metaLogradaFmt; }
+  function dashHtml(d, opts) {
+    opts = opts || {};
+    var h = '';
+    h += '<div class="actions" style="margin-bottom:10px"><span class="badge ' + (/Cierre/.test(d.corte) ? 'of' : 'prov') + '">' + esc(d.corte) + '</span><span class="badge">' + esc(d.etiquetaModoA) + '</span>' +
+      (d.cache === 'HIT' ? '<span class="badge" title="Resultado servido desde caché vigente (misma revisión de datos)">caché</span>' : '') +
+      (d.snapshotId ? '<span class="badge" title="Identificador de la vista generada; las exportaciones usan exactamente estos datos">Vista ' + esc(d.huella || '') + '</span>' : '') + '</div>';
+    h += kpisHtml(d.kpis);
+    if (d.metaAnual) h += '<div class="card"><h3>' + esc(d.metaAnual.titulo) + '</h3>' + chipsDe(d.metaAnual) + '<div class="chart" role="img" aria-label="Gráfica acumulado vs meta anual">' + (d.charts.metaAnual || '') + '</div>' +
+      '<details><summary>Tabla acumulado vs meta anual — ' + esc(resumenFila(d.metaAnual)) + '</summary>' + cmpTable(d.metaAnual, COLS_META) + '</details></div>';
+    if (d.mensual) h += '<details class="card" open><summary><b>' + esc(d.mensual.titulo) + '</b> <span class="small muted">' + esc(resumenFila(d.mensual)) + '</span></summary>' + chipsDe(d.mensual) + cmpTable(d.mensual, COLS_CMP('Base', 'Actual')) + '</details>';
+    if (d.acumulado) h += '<details class="card" open><summary><b>' + esc(d.acumulado.titulo) + '</b> <span class="small muted">' + esc(resumenFila(d.acumulado)) + '</span></summary>' + chipsDe(d.acumulado) + cmpTable(d.acumulado, COLS_CMP('Base acumulada', 'Acumulado')) + '</details>';
+    if (d.periodoSeleccionado) h += '<details class="card" open><summary><b>' + esc(d.periodoSeleccionado.titulo) + '</b></summary>' + chipsDe(d.periodoSeleccionado) + cmpTable(d.periodoSeleccionado, COLS_CMP('Mismos meses año base', 'Total del periodo')) + '</details>';
+    if (d.ajuste) h += ajusteHtml(d.ajuste);
+    else if (d.ajusteInfo && d.ajusteInfo.motivo && opts.mostrarInfoAjuste) h += '<div class="alert info">Ajuste BI vs Tesorería: ' + esc(d.ajusteInfo.motivo) + '</div>';
+    h += '<details class="card"><summary><b>Cobertura y fuente por mes</b></summary>' + covHtml(d.cobertura, 'Lado A — ' + (d.periodo || '')) + covHtml(d.coberturaBase, 'Lado B — año base') + '</details>';
+    if (d.advertencias && d.advertencias.length) h += '<details class="card"><summary><b>Notas de cálculo</b> <span class="small muted">(' + d.advertencias.length + ')</span></summary><ul class="note">' + d.advertencias.map(function (a) { return '<li>' + esc(a) + '</li>'; }).join('') + '</ul></details>';
+    if (!opts.sinOpcionales) {
+      h += '<details class="card"><summary><b>Vistas opcionales</b> <span class="small muted">tendencia, participación, histórico, diferencias</span></summary><div class="tabs" data-tabs style="margin-top:8px">' +
+        '<button class="on" data-t="tend">Tendencia mensual</button>' + (d.charts.participacion ? '<button data-t="part">Participación por unidad</button>' : '') +
+        '<button data-t="hist">Histórico interanual</button>' + (d.charts.diferencias ? '<button data-t="dif">Diferencias BI/Tesorería</button>' : '') + '</div>' +
+        '<div data-p="tend" class="chart">' + (d.charts.tendencia || '') + '</div>' + (d.charts.participacion ? '<div data-p="part" class="chart hidden">' + d.charts.participacion + '</div>' : '') +
+        '<div data-p="hist" class="hidden"><div class="empty">Cargando histórico…</div></div>' + (d.charts.diferencias ? '<div data-p="dif" class="chart hidden">' + d.charts.diferencias + '</div>' : '') + '</details>';
+    }
+    if (d.manifiesto) h += manifestHtml(d.manifiesto);
+    return h;
+  }
+  function ajusteHtml(a) {
+    var tab = { filas: a.filas.slice(0, -1), total: a.filas[a.filas.length - 1] };
+    var h = '<div class="card"><h3>' + esc(a.titulo) + (a.retrospectivo ? ' <span class="badge prov">Comparación retrospectiva</span>' : '') + '</h3>';
+    h += '<p class="small muted">BI: ' + esc(a.bi ? a.bi.importId + ' · recibido ' + fmtF(a.bi.recepcion) + ' · corte ' + (a.bi.corte ? fmtF(a.bi.corte) + (a.bi.corteCertificado ? '' : ' (no certificado)') : 'no confirmado') : '—') +
+      ' &nbsp;|&nbsp; Tesorería: ' + esc(a.tesoreria ? a.tesoreria.importId + ' · recibido ' + fmtF(a.tesoreria.recepcion) : '—') + '</p>';
+    h += cmpTable(tab, [{ t: 'Unidad', f: function (r) { return r.nombre; } }, { t: 'Power BI', f: function (r) { return r.biFmt; } }, { t: 'Tesorería', f: function (r) { return r.tesoreriaFmt; } }, { t: 'Tesorería − BI', f: function (r) { return r.ajusteFmt; }, s: 'signo' }]);
+    h += '<ul class="note">' + a.avisos.map(function (x) { return '<li>' + esc(x) + '</li>'; }).join('') + '</ul>';
+    if (a.cobertura) {
+      var lst = function (arr) { return arr.length ? arr.map(function (x) { return esc(x.unidadId + ' · ' + x.codigo + ' ' + x.etiqueta + ' (' + x.fmt + ')'); }).join('<br>') : '<span class="muted">Ninguno</span>'; };
+      h += '<details style="margin-top:8px"><summary class="small"><b>Cobertura de tributos</b> — ' + a.cobertura.pares + ' emparejados, ' + a.cobertura.soloT.length + ' solo Tesorería, ' + a.cobertura.soloBI.length + ' solo BI</summary><div class="grid g2 small" style="margin-top:8px"><div><b>Solo en Tesorería</b><br>' + lst(a.cobertura.soloT) + '</div><div><b>Solo en BI</b><br>' + lst(a.cobertura.soloBI) + '</div></div><p class="small muted">Los códigos se emparejan solo por equivalencia definida por el Administrador o por código idéntico (marcado como no validado). No se infieren equivalencias.</p></details>';
+    }
+    return h + '</div>';
+  }
+  function manifestHtml(m) {
+    return '<details class="card"><summary><b>Fuentes y versiones utilizadas</b> <span class="small muted">(' + esc(m.ensamblado === 'REPORTE_UNICO' ? 'basado en un solo reporte' : 'ensamblado con la versión vigente de cada mes') + ')</span></summary>' +
+      '<div class="table-wrap" style="margin-top:8px"><table class="t"><thead><tr><th>Importación</th><th>Fuente</th><th>Archivo</th><th>Recepción</th><th>Corte</th><th>Rev.</th></tr></thead><tbody>' +
+      m.versiones.map(function (v) { return '<tr><td class="l mono">' + esc(v.importId) + '</td><td class="l">' + esc(v.fuente) + '</td><td class="l">' + esc(v.archivo || '') + '</td><td>' + fmtF(v.recepcion) + '</td><td>' + (v.corte ? fmtF(v.corte) + (v.corteCertificado ? '' : ' *') : 'N/D') + '</td><td>' + esc(v.revision) + '</td></tr>'; }).join('') +
+      '</tbody></table></div><p class="small muted">* corte no certificado. Motor ' + esc(m.motor) + ' · revisión de datos ' + esc(m.revisionDatos) + ' · generado ' + esc(m.generadoEn) + '</p></details>';
+  }
+  function wireTabs(root) {
+    $$('[data-tabs]', root).forEach(function (tabs) {
+      $$('button', tabs).forEach(function (b) {
+        b.addEventListener('click', function () {
+          $$('button', tabs).forEach(function (x) { x.classList.toggle('on', x === b); });
+          var card = tabs.parentNode;
+          $$('[data-p]', card).forEach(function (p) { p.classList.toggle('hidden', p.getAttribute('data-p') !== b.getAttribute('data-t')); });
+          if (b.getAttribute('data-t') === 'hist') loadHistorico($('[data-p="hist"]', card));
+        });
+      });
+    });
+  }
+  function loadHistorico(el) {
+    if (el.getAttribute('data-ok')) return;
+    api('api_historicoInteranual').then(function (r) {
+      el.setAttribute('data-ok', '1');
+      if (!r.anios.length) { el.innerHTML = '<div class="empty">Sin años disponibles.</div>'; return; }
+      var h = '<div class="table-wrap"><table class="t"><thead><tr><th>Unidad</th>' + r.anios.map(function (a) { return '<th>' + a.anio + '</th>'; }).join('') + '</tr></thead><tbody>';
+      r.unidades.forEach(function (u, i) {
+        h += '<tr><td class="l">' + esc(u.nombre) + '</td>' + r.anios.map(function (a) { var c = a.unidades[i]; return '<td title="' + esc(c.origen) + '"' + (c.centavos === null ? ' class="nd"' : '') + '>' + (c.centavos === null ? 'N/D' : esc(fmtL(c.centavos))) + (c.parcial ? ' *' : '') + '</td>'; }).join('') + '</tr>';
+      });
+      el.innerHTML = h + '</tbody></table></div><p class="small muted">Pase el cursor sobre cada cifra para ver su origen (cierres completos, referencia no contrastada o parcial *). Los años parciales no se usan como meta anual.</p>';
+    }).catch(function (e) { el.innerHTML = '<div class="alert">' + esc(e.mensaje) + '</div>'; });
+  }
+  function fmtL(c) { var neg = c < 0, a = Math.abs(c), i = Math.floor(a / 100), d = a % 100; return (neg ? '-' : '') + 'L ' + String(i).replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + (d < 10 ? '0' : '') + d; }
+
+  // ------------------------------------------------------------------ descargas
+  function solicitarReporte(btn, req, cont) {
+    req.requestId = rid();
+    return busy(btn, function () {
+      return api('api_solicitarReporte', req).catch(function (e) {
+        if (e && e.codigo === 'SNAPSHOT_NO_DISPONIBLE') { var box0 = cont || $('#repJob'); if (box0) box0.innerHTML = '<div class="alert">' + esc(e.mensaje) + '</div>'; S.ultimoDash = null; }
+        throw e;
+      }).then(function (r) {
+        var box = cont || $('#repJob');
+        if (box) box.innerHTML = jobHtml(r.trabajo);
+        var fin = function (j) {
+          if (!j) return;
+          if (j.estado === 'LISTO' && j.resultado) { toast('Archivo generado: ' + j.resultado.nombreArchivo, true); descargar(j.resultado.reporteId); }
+          else if (j.estado === 'ERROR') toast('Error al generar: ' + j.error);
+        };
+        if (['LISTO', 'ERROR', 'CANCELADO'].indexOf(r.trabajo.estado) >= 0) return fin(r.trabajo);
+        return pollJob(r.trabajo.id, function (j) { if (box) box.innerHTML = jobHtml(j); }).then(fin);
+      });
+    });
+  }
+  function descargar(reporteId) {
+    api('api_registrarEvento', { tipo: 'CLIC_DESCARGA', reporteId: reporteId }).catch(function () {});
+    return api('api_descargarReporte', reporteId).then(function (f) {
+      var bin = atob(f.base64), arr = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      var url = URL.createObjectURL(new Blob([arr], { type: f.mimeType }));
+      var a = document.createElement('a'); a.href = url; a.download = f.nombre; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(url); }, 30000);
+    }).catch(err);
+  }
+
+  // ------------------------------------------------------------------ VISTA: Inicio
+  function vInicio() {
+    var el = $('#v-inicio'), b = S.boot;
+    if (!b) return;
+    var u = b.ultimoCorte;
+    var h = '<div class="view-head"><div><h2>Inicio</h2><p class="muted">' + (u ? 'Último corte disponible: <b>' + esc(mesN(u.mes) + ' ' + u.anio) + '</b> · ' + (u.fuente === 'TESORERIA' ? '<span class="badge of">Oficial — Cierre Tesorería</span>' : '<span class="badge prov">Provisional — Avance BI</span>') + ' · recibido ' + fmtF(u.recepcion) + (u.fechaCorte ? ' · corte ' + fmtF(u.fechaCorte) : '') : 'Aún no hay importaciones aprobadas.') + '</p></div>' +
+      '<div class="actions"><button class="btn" id="iniRefrescar">Actualizar</button><button class="btn dark" id="iniArmar">Abrir en Armar dashboard</button></div></div>';
+    if (!b.inicio) {
+      h += '<div class="card empty"><h3>Sin datos todavía</h3><p>' + (can('IMPORTAR') ? 'Cargue el primer cierre de Tesorería o avance BI en <b>Cargar reportes</b>.' : 'El Administrador aún no ha cargado y aprobado reportes.') + '</p></div>';
+    } else {
+      h += '<p class="small muted">Vista: ' + esc(b.inicio.alcance.join(' · ')) + '</p>' + dashHtml(b.inicio, { mostrarInfoAjuste: false });
+    }
+    el.innerHTML = h;
+    wireTabs(el);
+    $('#iniArmar') && $('#iniArmar').addEventListener('click', function () { show('armar'); });
+    $('#iniRefrescar').addEventListener('click', function () { var bt = this; busy(bt, function () { return api('api_bootstrap').then(function (r) { applyBoot(r); vInicio(); }); }); });
+  }
+
+  // ------------------------------------------------------------------ VISTA: Armar dashboard
+  function defaultFiltros() {
+    var u = S.boot && S.boot.ultimoCorte, y = u ? u.anio : Number((S.boot ? S.boot.config.hoy : '2026').slice(0, 4));
+    return { modoA: 'CONSOLIDADO', modoB: 'CIERRE_OFICIAL', importIdA: '', importIdB: '', anio: y, anioBase: y - 1, mes: u ? u.mes : 1, meses: [], usarRango: false, unidades: [], consulta: 'VIGENTE', asOf: '', incluirAjuste: false, ajusteBiId: '', politicaReferencias: S.boot ? S.boot.config.politicaReferencias : 'PERMITIR_ETIQUETADAS' };
+  }
+  function vArmar() {
+    var el = $('#v-armar');
+    if (!S.filtrosActuales) S.filtrosActuales = defaultFiltros();
+    if (el.getAttribute('data-ok')) { scopePreview(); return; }
+    el.setAttribute('data-ok', '1');
+    var b = S.boot, anios = b.anios.length ? b.anios.slice() : [S.filtrosActuales.anio];
+    var yrs = []; for (var y = Math.min.apply(null, anios) - 6; y <= Math.max.apply(null, anios) + 1; y++) yrs.push(y);
+    var opt = function (arr, sel) { return arr.map(function (x) { return '<option value="' + esc(x[0]) + '"' + (String(x[0]) === String(sel) ? ' selected' : '') + '>' + esc(x[1]) + '</option>'; }).join(''); };
+    var modos = Object.keys(MODOS).map(function (k) { return [k, MODOS[k]]; });
+    var imps = function () { return [['', '— seleccione —']].concat(b.importaciones.slice().sort(function (x, y) { var kx = [x.fuente, x.anio, ('0' + Math.max.apply(null, x.meses || [0])).slice(-2), x.corte || x.recepcion || ''].join('|'), ky = [y.fuente, y.anio, ('0' + Math.max.apply(null, y.meses || [0])).slice(-2), y.corte || y.recepcion || ''].join('|'); return kx < ky ? 1 : -1; }).map(function (i) { return [i.id, i.fuente + ' ' + i.anio + ' · meses ' + (i.meses || []).join(',') + (i.corte ? ' · corte ' + fmtF(i.corte) + (i.corteCertificado ? '' : ' (no cert.)') : '') + ' · rec. ' + (i.recepcion ? fmtF(i.recepcion) : 'desconocida') + ' · r' + i.revision + (i.archivo ? ' · ' + i.archivo : '')]; })); };
+    var h = '<div class="view-head"><div><h2>Armar dashboard</h2><p class="muted">Defina el alcance; revise la previsualización textual y genere. La meta institucional es siempre la recaudación total del año anterior.</p></div>' +
+      '<div class="actions"><select id="fVista" aria-label="Vistas guardadas" style="min-width:220px"><option value="">Vistas guardadas…</option>' + b.vistas.map(function (v) { return '<option value="' + esc(v.id) + '">' + esc(v.nombre) + (v.compartida ? ' (compartida)' : '') + '</option>'; }).join('') + '</select></div></div>';
+    h += '<div class="card"><div class="grid g2">' +
+      '<div class="side"><h4>Lado A — año analizado</h4><div class="form" style="margin-top:8px">' +
+      '<label class="f">Modo de fuente<select id="fModoA">' + opt(modos, S.filtrosActuales.modoA) + '</select></label>' +
+      '<label class="f">Año analizado<select id="fAnio">' + opt(yrs.map(function (x) { return [x, x]; }), S.filtrosActuales.anio) + '</select></label>' +
+      '<label class="f" id="wImpA">Reporte (lado A)<select id="fImpA">' + opt(imps(), S.filtrosActuales.importIdA) + '</select></label></div></div>' +
+      '<div class="side" style="border-left-color:var(--urbano)"><h4>Lado B — año base</h4><div class="form" style="margin-top:8px">' +
+      '<label class="f">Modo de fuente<select id="fModoB">' + opt(modos, S.filtrosActuales.modoB) + '</select></label>' +
+      '<label class="f">Año base<select id="fAnioB">' + opt(yrs.map(function (x) { return [x, x]; }), S.filtrosActuales.anioBase) + '</select></label>' +
+      '<label class="f" id="wImpB">Reporte (lado B)<select id="fImpB">' + opt(imps(), S.filtrosActuales.importIdB) + '</select></label></div></div></div>' +
+      '<div class="form" style="margin-top:14px">' +
+      '<label class="f">Mes de corte<select id="fMes">' + opt(MESES.map(function (m, i) { return [i + 1, m]; }), S.filtrosActuales.mes) + '</select></label>' +
+      '<label class="f">Tipo de periodo<select id="fRango"><option value="0">Mes y acumulado enero–mes</option><option value="1"' + (S.filtrosActuales.usarRango ? ' selected' : '') + '>Rango / meses específicos</option></select></label>' +
+      '<label class="f">Datos<select id="fConsulta"><option value="VIGENTE">Datos vigentes</option><option value="A_FECHA"' + (S.filtrosActuales.consulta === 'A_FECHA' ? ' selected' : '') + '>Como se conocían a una fecha</option></select></label>' +
+      '<label class="f" id="wAsOf">Fecha de referencia<input type="date" id="fAsOf" value="' + esc(S.filtrosActuales.asOf) + '"></label>' +
+      '<label class="f">Bases de referencia<select id="fPol"><option value="PERMITIR_ETIQUETADAS">Permitir referencias rotuladas</option><option value="SOLO_VALIDADAS"' + (S.filtrosActuales.politicaReferencias === 'SOLO_VALIDADAS' ? ' selected' : '') + '>Solo referencias validadas</option></select></label>' +
+      '</div>' +
+      '<div id="wMeses" style="margin-top:12px"><div class="small muted" style="margin-bottom:4px">Meses del periodo</div><div class="chips" id="fMeses">' + MESES.map(function (m, i) { return '<span class="chip' + (S.filtrosActuales.meses.indexOf(i + 1) >= 0 ? ' on' : '') + '" data-m="' + (i + 1) + '" tabindex="0" role="checkbox">' + m.slice(0, 3) + '</span>'; }).join('') + '</div></div>' +
+      '<div style="margin-top:12px"><div class="small muted" style="margin-bottom:4px">Unidades (ninguna marcada = todas)</div><div class="chips" id="fUnid">' + b.unidades.map(function (u) { return '<span class="chip' + (S.filtrosActuales.unidades.indexOf(u.id) >= 0 ? ' on' : '') + '" data-u="' + esc(u.id) + '" tabindex="0" role="checkbox">' + esc(u.nombre) + '</span>'; }).join('') + '</div></div>' +
+      '<div class="form" style="margin-top:12px"><label class="f"><span><input type="checkbox" id="fAjuste"' + (S.filtrosActuales.incluirAjuste ? ' checked' : '') + '> Incluir ajuste BI vs Tesorería</span></label>' +
+      '<label class="f" id="wAjBi">BI para el ajuste (opcional)<select id="fAjBi">' + opt([['', 'Automático (último BI antes del cierre)']].concat(b.importaciones.filter(function (i) { return i.fuente === 'POWERBI'; }).map(function (i) { return [i.id, i.anio + ' · meses ' + (i.meses || []).join(',') + ' · rec. ' + fmtF(i.recepcion)]; })), S.filtrosActuales.ajusteBiId) + '</select></label></div>' +
+      '<div class="scope" id="scope" style="margin-top:12px"></div>' +
+      '<div class="actions" style="margin-top:12px"><button class="btn pri" id="bGen">Generar</button><button class="btn" id="bGuardar">Guardar vista</button><button class="btn" id="bRest">Restaurar</button>' +
+      '<span style="flex:1"></span><button class="btn dark" id="bPdf">Descargar PDF</button><button class="btn dark" id="bXlsx">Descargar Excel</button><button class="btn" id="bCsv">CSV</button></div><div id="armJob" style="margin-top:8px"></div></div>' +
+      '<div id="armRes"><div class="card empty">Configure el alcance y presione <b>Generar</b>.</div></div>';
+    el.innerHTML = h;
+    var ids = ['fModoA', 'fAnio', 'fImpA', 'fModoB', 'fAnioB', 'fImpB', 'fMes', 'fRango', 'fConsulta', 'fAsOf', 'fPol', 'fAjuste', 'fAjBi'];
+    ids.forEach(function (id) {
+      $('#' + id).addEventListener('change', function () {
+        if (id === 'fAnio') { $('#fAnioB').value = String(Number(this.value) - 1); }
+        if (id === 'fMes') S.mesManual = true;
+        if ((id === 'fModoA' || id === 'fAnio' || id === 'fImpA') && !S.mesManual) { var um = ultimoMes($('#fModoA').value, Number($('#fAnio').value), $('#fImpA').value); if (um) $('#fMes').value = String(um); }
+        readFiltros(); scopePreview();
+      });
+    });
+    $$('#fMeses .chip, #fUnid .chip').forEach(function (c) {
+      var tog = function () { c.classList.toggle('on'); c.setAttribute('aria-checked', c.classList.contains('on')); readFiltros(); scopePreview(); };
+      c.addEventListener('click', tog); c.addEventListener('keydown', function (e) { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); tog(); } });
+    });
+    $('#bGen').addEventListener('click', function () { generar(this); });
+    $('#bRest').addEventListener('click', function () { S.filtrosActuales = defaultFiltros(); el.removeAttribute('data-ok'); vArmar(); });
+    $('#bGuardar').addEventListener('click', guardarVista);
+    $('#fVista').addEventListener('change', function () {
+      var v = S.boot.vistas.filter(function (x) { return x.id === this.value; }, this)[0];
+      if (!v) return;
+      var f = v.filtros; S.filtrosActuales = Object.assign(defaultFiltros(), f, { usarRango: f.meses && f.meses.length > 0 });
+      el.removeAttribute('data-ok'); vArmar(); toast('Vista "' + v.nombre + '" cargada. Presione Generar.', true);
+    });
+    ['bPdf', 'bXlsx', 'bCsv'].forEach(function (id) {
+      $('#' + id).addEventListener('click', function () {
+        // Se exporta EXACTAMENTE la vista generada (snapshot del servidor), no una consulta nueva.
+        if (!S.ultimoDash || !S.ultimoDash.snapshotId) return toast('Genere primero la vista que desea exportar.');
+        if (JSON.stringify(readFiltros()) !== S.dashFiltros) return toast('Los filtros cambiaron después de generar la vista. Pulse Generar para actualizarla y luego exporte.');
+        solicitarReporte(this, { tipo: 'DASHBOARD', formato: id === 'bPdf' ? 'PDF' : id === 'bXlsx' ? 'XLSX' : 'CSV', snapshotId: S.ultimoDash.snapshotId }, $('#armJob'));
+      });
+    });
+    readFiltros(); scopePreview();
+  }
+  /** Último mes con datos aprobados para el modo/año elegido (sugerencia; el usuario puede cambiarlo). */
+  function ultimoMes(modo, anio, importId) {
+    var imps = (S.boot.importaciones || []).filter(function (i) { return i.anio === anio; });
+    if (modo === 'REPORTE_UNICO') { var x = imps.filter(function (i) { return i.id === importId; })[0]; return x ? Math.max.apply(null, x.meses) : null; }
+    var src = modo === 'CIERRE_OFICIAL' ? ['TESORERIA'] : modo === 'AVANCE_BI' ? ['POWERBI'] : ['TESORERIA', 'POWERBI'];
+    var m = 0; imps.forEach(function (i) { if (src.indexOf(i.fuente) >= 0) (i.meses || []).forEach(function (k) { if (k > m) m = k; }); });
+    return m || null;
+  }
+  function readFiltros() {
+    var f = S.filtrosActuales;
+    f.modoA = $('#fModoA').value; f.modoB = $('#fModoB').value; f.anio = Number($('#fAnio').value); f.anioBase = Number($('#fAnioB').value);
+    f.importIdA = f.modoA === 'REPORTE_UNICO' ? $('#fImpA').value : ''; f.importIdB = f.modoB === 'REPORTE_UNICO' ? $('#fImpB').value : '';
+    f.mes = Number($('#fMes').value); f.usarRango = $('#fRango').value === '1';
+    f.meses = f.usarRango ? $$('#fMeses .chip.on').map(function (c) { return Number(c.getAttribute('data-m')); }) : [];
+    f.unidades = $$('#fUnid .chip.on').map(function (c) { return c.getAttribute('data-u'); });
+    f.consulta = $('#fConsulta').value; f.asOf = f.consulta === 'A_FECHA' ? $('#fAsOf').value : '';
+    f.politicaReferencias = $('#fPol').value; f.incluirAjuste = $('#fAjuste').checked; f.ajusteBiId = f.incluirAjuste ? $('#fAjBi').value : '';
+    $('#wImpA').classList.toggle('hidden', f.modoA !== 'REPORTE_UNICO'); $('#wImpB').classList.toggle('hidden', f.modoB !== 'REPORTE_UNICO');
+    $('#wMeses').classList.toggle('hidden', !f.usarRango); $('#wAsOf').classList.toggle('hidden', f.consulta !== 'A_FECHA'); $('#wAjBi').classList.toggle('hidden', !f.incluirAjuste);
+    var out = {}; ['modoA', 'modoB', 'importIdA', 'importIdB', 'anio', 'anioBase', 'mes', 'meses', 'unidades', 'consulta', 'asOf', 'incluirAjuste', 'ajusteBiId', 'politicaReferencias'].forEach(function (k) { out[k] = f[k]; });
+    return out;
+  }
+  function scopePreview() {
+    var f = S.filtrosActuales; if (!$('#scope')) return;
+    var un = f.unidades.length ? f.unidades.map(function (u) { var x = S.boot.unidades.filter(function (y) { return y.id === u; })[0]; return x ? x.nombre : u; }).join(', ') : 'Todas (6)';
+    var items = [];
+    items.push('Comparación: <b>' + f.anio + '</b> (' + esc(MODOS[f.modoA]) + ') vs <b>' + f.anioBase + '</b> (' + esc(MODOS[f.modoB]) + ')' + (f.anioBase !== f.anio - 1 ? ' — <b>base alternativa</b>; la meta anual sigue siendo ' + (f.anio - 1) : ''));
+    if (f.usarRango && f.meses.length) {
+      var s = f.meses.slice().sort(function (a, b) { return a - b; }), cont = s.every(function (m, i) { return m === i + 1; });
+      items.push(cont ? 'Acumulado <b>enero–' + mesN(s[s.length - 1]) + '</b>' : '<b>Total del periodo seleccionado</b> (' + s.map(mesN).join(', ') + ') vs mismos meses del año base; además el acumulado institucional enero–' + mesN(s[s.length - 1]));
+    } else items.push('Mes <b>' + mesN(f.mes) + '</b>, acumulado <b>enero–' + mesN(f.mes) + '</b> y avance contra la meta anual ' + (f.anio - 1));
+    items.push('Unidades: ' + esc(un));
+    items.push(f.consulta === 'A_FECHA' ? 'Datos <b>como se conocían al ' + (f.asOf ? fmtF(f.asOf) : '(indique fecha)') + '</b>: solo reportes recibidos y aprobados hasta esa fecha' : 'Datos <b>vigentes</b> (versión aprobada actual de cada mes)');
+    if (f.modoA === 'REPORTE_UNICO') items.push('Lado A basado en <b>un solo reporte</b>: ' + esc(f.importIdA || '(seleccione)'));
+    else items.push('Lado A <b>ensamblado</b> con la versión vigente de cada mes (cada mes muestra su fuente).');
+    if (f.incluirAjuste) items.push('Incluye ajuste BI vs Tesorería (' + (f.ajusteBiId ? 'BI ' + esc(f.ajusteBiId) : 'BI automático') + ')');
+    $('#scope').innerHTML = '<b>Alcance antes de generar</b><ul style="margin:6px 0 0;padding-left:18px">' + items.map(function (i) { return '<li>' + i + '</li>'; }).join('') + '</ul>';
+  }
+  function generar(btn) {
+    var f = readFiltros();
+    var seq = ++S.seq;
+    $('#armRes').innerHTML = '<div class="card">' + skel(6) + '</div>';
+    return busy(btn, function () {
+      return api('api_generarDashboard', f, seq).then(function (r) {
+        if (r.seq !== S.seq) return; // respuesta tardía de un filtro anterior: se descarta
+        S.ultimoDash = r.dash; S.dashFiltros = JSON.stringify(f);
+        $('#armRes').innerHTML = dashHtml(r.dash, { mostrarInfoAjuste: f.incluirAjuste });
+        wireTabs($('#armRes'));
+      }).catch(function (e) { if (seq === S.seq) $('#armRes').innerHTML = '<div class="card"><div class="alert">' + esc(e.mensaje) + '</div></div>'; throw e; });
+    });
+  }
+  function guardarVista() {
+    var f = readFiltros();
+    modal('<h3>Guardar vista</h3><div class="form" style="margin-top:10px"><label class="f">Nombre<input id="vNom" maxlength="80"></label>' + (can('COMPARTIR_VISTA') ? '<label class="f"><span><input type="checkbox" id="vComp"> Compartir con usuarios autorizados</span></label>' : '') + (can('ADMINISTRAR') ? '<label class="f"><span><input type="checkbox" id="vApr"> Vista aprobada para procesos automáticos</span></label>' : '') + '</div><div class="actions" style="margin-top:14px"><button class="btn pri" id="vOk">Guardar</button><button class="btn" data-close>Cancelar</button></div>');
+    $('#vOk').addEventListener('click', function () {
+      var b = this;
+      busy(b, function () {
+        return api('api_guardarVista', { nombre: $('#vNom').value, filtros: f, compartida: $('#vComp') ? $('#vComp').checked : false, aprobada: $('#vApr') ? $('#vApr').checked : false }).then(function () {
+          closeModal(); toast('Vista guardada.', true);
+          return api('api_bootstrap').then(function (r) { applyBoot(r); $('#v-armar').removeAttribute('data-ok'); vArmar(); });
+        });
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------ VISTA: Cargar reportes
+  function vCargar() {
+    var el = $('#v-cargar');
+    if (!el.getAttribute('data-ok')) {
+      el.setAttribute('data-ok', '1');
+      el.innerHTML = '<div class="view-head"><div><h2>Cargar reportes</h2><p class="muted">XLSX/CSV de Tesorería (cierre) o Power BI (avance). El original se conserva inmutable con su huella SHA-256; reimportar el mismo archivo no duplica ingresos.</p></div></div>' +
+        '<div class="grid g2"><div class="card"><h3>Subir archivo</h3><label class="drop" id="drop" tabindex="0"><input type="file" id="fFile" accept=".xlsx,.xls,.csv,.pdf,.docx" class="hidden"><b>Arrastre aquí</b> o haga clic para elegir (máx. ' + esc(S.boot.config.maxSubidaMb) + ' MB).<div class="small muted">PDF/DOCX se guardan solo como documento de referencia.</div></label>' +
+        '<div class="form" style="margin-top:10px"><label class="f">Fecha de recepción<input type="date" id="fRec" value="' + esc(S.boot.config.hoy) + '" max="' + esc(S.boot.config.hoy) + '"></label></div><div id="upJob" style="margin-top:8px"></div></div>' +
+        '<div class="card"><h3>Importar desde Drive</h3><p class="small muted">Archivo grande: coloque el archivo en la carpeta <b>Entrada</b> (o una carpeta autorizada) y pegue aquí su URL o ID. Si pega una <b>carpeta</b>, se crea un lote en <b>Importar histórico</b> (exploración recursiva, sin límite de 60 archivos).</p><div class="form"><label class="f">URL o ID de Drive<input id="fDrive" placeholder="https://drive.google.com/…"></label><label class="f">Fecha de recepción<input type="date" id="fRec2" value="' + esc(S.boot.config.hoy) + '" max="' + esc(S.boot.config.hoy) + '"></label></div><div class="actions" style="margin-top:10px"><button class="btn dark" id="bDrive">Importar</button></div><div id="drvRes" style="margin-top:8px"></div></div></div>' +
+        '<div class="card"><div class="view-head" style="margin:0 0 8px"><h3>Importaciones en proceso</h3><button class="btn sm" id="bRefImp">Actualizar</button></div><div id="impList">' + skel(3) + '</div></div><div id="preview"></div>';
+      var drop = $('#drop'), inp = $('#fFile');
+      drop.addEventListener('dragover', function (e) { e.preventDefault(); drop.classList.add('over'); });
+      drop.addEventListener('dragleave', function () { drop.classList.remove('over'); });
+      drop.addEventListener('drop', function (e) { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files[0]) subir(e.dataTransfer.files[0]); });
+      drop.addEventListener('keydown', function (e) { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); inp.click(); } });
+      inp.addEventListener('change', function () { if (inp.files[0]) subir(inp.files[0]); inp.value = ''; });
+      $('#bDrive').addEventListener('click', function () {
+        var b = this;
+        busy(b, function () {
+          return api('api_importarDesdeDrive', { id: $('#fDrive').value, fechaRecepcion: $('#fRec2').value, requestId: rid() }).then(function (r) {
+            if (r.lote) { $('#drvRes').innerHTML = '<div class="alert info">' + esc(r.mensaje) + ' <button class="btn sm" id="irLote">Ir a Importar histórico</button></div>'; S.loteId = r.loteId; $('#irLote').addEventListener('click', function () { show('lotes'); }); return; }
+            $('#drvRes').innerHTML = r.resultados.map(function (x) { return '<div class="small">' + esc(x.nombreArchivo) + ': ' + (x.error ? '<b>' + esc(x.error) + '</b>' : x.duplicado ? esc(x.mensaje) : 'registrado ' + esc(x.importId) + (x.trabajo ? ' · ' + esc(x.trabajo.estado) : '')) + '</div>'; }).join('');
+            listarImportaciones();
+          });
+        });
+      });
+      $('#bRefImp').addEventListener('click', function () { var b = this; busy(b, listarImportaciones); });
+    }
+    listarImportaciones();
+  }
+  function subir(file) {
+    var max = S.boot.config.maxSubidaMb * 1048576;
+    if (file.size > max) return toast('El archivo supera ' + S.boot.config.maxSubidaMb + ' MB. Use "Importar desde Drive".');
+    if (S.subiendo) return toast('Ya hay una carga en curso.');
+    S.subiendo = true;
+    $('#upJob').innerHTML = '<div class="small">Leyendo ' + esc(file.name) + '…</div>';
+    var rd = new FileReader();
+    rd.onerror = function () { S.subiendo = false; toast('No se pudo leer el archivo.'); };
+    rd.onload = function () {
+      var b64 = String(rd.result).split(',')[1] || '';
+      $('#upJob').innerHTML = '<div class="small">Enviando y procesando ' + esc(file.name) + '…</div><div class="progress"><span style="width:15%"></span></div>';
+      api('api_importarSubida', { nombre: file.name, base64: b64, fechaRecepcion: $('#fRec').value, requestId: rid() }).then(function (r) {
+        if (r.duplicado) { $('#upJob').innerHTML = '<div class="alert info">' + esc(r.mensaje) + '</div>'; return verPreview(r.importId); }
+        if (r.esDocumento) { $('#upJob').innerHTML = '<div class="alert info">Documento de referencia guardado (' + esc(r.importId) + '). No se extraen cifras automáticamente.</div>'; return; }
+        $('#upJob').innerHTML = jobHtml(r.trabajo);
+        var fin = function () { listarImportaciones(); verPreview(r.importId); };
+        if (r.trabajo && r.trabajo.estado !== 'LISTO' && r.trabajo.estado !== 'ERROR') return pollJob(r.trabajo.id, function (j) { $('#upJob').innerHTML = jobHtml(j); }).then(fin);
+        fin();
+      }).catch(function (e) { $('#upJob').innerHTML = '<div class="alert">' + esc(e.mensaje) + '</div>'; }).then(function () { S.subiendo = false; });
+    };
+    rd.readAsDataURL(file);
+  }
+  function estadoBadge(e) { var c = { APROBADA: 'of', PREVISUALIZADA: 'prov', RECIBIDA: 'prov', APROBANDO: 'prov', REVOCADA: 'err', DESCARTADA: '', ERROR: 'err', REFERENCIA: '' }[e]; return '<span class="badge ' + (c || '') + '">' + esc(e) + '</span>'; }
+  function listarImportaciones() {
+    return api('api_historico', {}).then(function (rows) {
+      var act = rows.filter(function (r) { return ['RECIBIDA', 'PREVISUALIZADA', 'APROBANDO', 'ERROR'].indexOf(r.estado) >= 0; });
+      $('#impList').innerHTML = act.length ? '<div class="table-wrap"><table class="t"><thead><tr><th>Importación</th><th>Archivo</th><th>Fuente</th><th>Año</th><th>Estado</th><th>Errores</th><th>Advert.</th><th></th></tr></thead><tbody>' +
+        act.map(function (r) { return '<tr><td class="l mono">' + esc(r.id) + '</td><td class="l">' + esc(r.nombreArchivo) + '</td><td>' + esc(r.fuente || '—') + '</td><td>' + esc(r.anio || '—') + '</td><td>' + estadoBadge(r.estado) + '</td><td>' + esc(r.errores) + '</td><td>' + esc(r.advertencias) + '</td><td><button class="btn sm" data-prev="' + esc(r.id) + '">Revisar</button></td></tr>'; }).join('') +
+        '</tbody></table></div>' : '<div class="empty">No hay importaciones pendientes de revisión.</div>';
+      $$('[data-prev]', $('#impList')).forEach(function (b) { b.addEventListener('click', function () { verPreview(b.getAttribute('data-prev')); }); });
+    }).catch(function (e) { $('#impList').innerHTML = '<div class="alert">' + esc(e.mensaje) + '</div>'; });
+  }
+  function verPreview(id, target) {
+    var box = target || $('#preview');
+    box.innerHTML = '<div class="card">' + skel(8) + '</div>';
+    return (target ? api('api_detalleImportacion', id) : api('api_obtenerPreview', id)).then(function (p) { renderPreview(p, box, !target); box.scrollIntoView({ behavior: 'smooth' }); }).catch(function (e) { box.innerHTML = '<div class="card"><div class="alert">' + esc(e.mensaje) + '</div></div>'; });
+  }
+  function renderPreview(p, box, editable) {
+    var i = p.importacion;
+    if (!p.lista) { box.innerHTML = '<div class="card"><h3>' + esc(i.id) + '</h3><p>Estado ' + estadoBadge(i.estado) + '. La previsualización aún no está disponible.</p></div>'; return; }
+    var ed = editable && ['PREVISUALIZADA', 'ERROR', 'RECIBIDA'].indexOf(i.estado) >= 0;
+    var h = '<div class="card"><div class="view-head" style="margin:0"><div><h3>Previsualización · ' + esc(i.nombreArchivo) + '</h3><p class="small muted mono">' + esc(i.id) + ' · SHA-256 ' + esc(String(i.hash).slice(0, 24)) + '… · ' + esc(Math.round((i.bytes || 0) / 1024)) + ' KB</p></div><div>' + estadoBadge(i.estado) + '</div></div>';
+    h += '<div class="grid g4" style="margin-top:10px"><div><div class="small muted">Fuente detectada</div><b>' + esc(p.fuente || 'Desconocida') + '</b>' + (p.deteccion && p.deteccion.confianza ? ' <span class="small muted">(' + esc(p.deteccion.confianza) + ')</span>' : '') + '</div>' +
+      '<div><div class="small muted">Año</div><b>' + esc(p.anio || 'N/D') + '</b></div><div><div class="small muted">Meses cubiertos</div><b>' + esc((p.mesesCubiertos || []).map(mesN).join(', ') || 'Ninguno') + '</b></div>' +
+      '<div><div class="small muted">Corte</div><b>' + esc(p.corte ? p.corte.etiqueta : 'N/D') + '</b></div></div>';
+    if (p.mesesNoCubiertos && p.mesesNoCubiertos.length) h += '<p class="small muted">No cubiertos (no son ingreso cero): ' + esc(p.mesesNoCubiertos.map(mesN).join(', ')) + '</p>';
+    if (ed) {
+      h += '<h4 style="margin-top:12px">Metadatos (confirmar antes de aprobar)</h4><div class="form" style="margin-top:6px">' +
+        '<label class="f">Fecha de recepción<input type="date" id="mRec" value="' + esc(i.fechaRecepcion) + '" max="' + esc(S.boot.config.hoy) + '"></label>' +
+        '<label class="f">Fecha de emisión<input type="date" id="mEmi" value="' + esc(i.fechaEmision) + '"></label>' +
+        '<label class="f">Fecha de corte<input type="date" id="mCorte" value="' + esc(i.fechaCorte) + '"></label>' +
+        '<label class="f"><span><input type="checkbox" id="mCert"' + (i.corteCertificado ? ' checked' : '') + '> Corte certificado</span></label>' +
+        '<label class="f">Año (si no se detectó)<input type="number" id="mAnio" min="2000" max="2100" value="' + esc((i.opciones || {}).anio || '') + '"></label>' +
+        '<label class="f">Forzar fuente<select id="mFuente"><option value="">Detección automática</option><option value="TESORERIA">Tesorería</option><option value="POWERBI">Power BI</option></select></label></div>' +
+        (p.corte && p.corte.fechaCorteSugerida && p.fuente === 'POWERBI' ? '<div class="alert">Fecha de corte BI sugerida por ' + esc(p.corte.sugerenciaOrigen || 'nombre de archivo') + ': ' + fmtF(p.corte.fechaCorteSugerida) + '. <b>No es una certificación.</b> <button class="btn sm" id="mUsarSug">Usar sugerencia</button></div>' : '') +
+        '<div class="actions" style="margin-top:8px"><button class="btn" id="mGuardar">Guardar metadatos</button><span class="small muted">Cambiar año o fuente reprocesa el archivo.</span></div>';
+    }
+    // Tabla unidad × mes
+    var ms = p.mesesCubiertos || [];
+    h += '<h4 style="margin-top:14px">Seis unidades por mes</h4><div class="table-wrap"><table class="t"><thead><tr><th>Unidad</th>' + ms.map(function (m) { return '<th>' + esc(mesN(m).slice(0, 3)) + '</th>'; }).join('') + '</tr></thead><tbody>' +
+      p.unidades.map(function (u) { var row = p.tabla[u.id] || {}; return '<tr><td class="l">' + esc(u.nombre) + '</td>' + ms.map(function (m) { return row[m] ? '<td>' + esc(row[m].f) + '</td>' : '<td class="nd">—</td>'; }).join('') + '</tr>'; }).join('') +
+      '<tr class="tot"><td class="l">TOTAL</td>' + p.totales.map(function (t) { return '<td>' + esc(t.f) + '</td>'; }).join('') + '</tr></tbody></table></div>';
+    if (p.componentesUltimoMes && p.componentesUltimoMes.length) h += '<details style="margin-top:8px"><summary class="small"><b>Componentes del último mes</b></summary><div class="table-wrap" style="margin-top:6px"><table class="t"><thead><tr><th>Unidad</th><th>Componente</th><th>Importe</th></tr></thead><tbody>' + p.componentesUltimoMes.map(function (c) { return '<tr><td class="l">' + esc(c.unidadId) + '</td><td class="l">' + esc(c.nombre) + '</td><td>' + esc(c.fmt) + '</td></tr>'; }).join('') + '</tbody></table></div></details>';
+    if (p.cambiosVsVigente && p.cambiosVsVigente.length) {
+      var rev = p.cambiosVsVigente.filter(function (c) { return c.tipo === 'REVISION'; });
+      h += '<h4 style="margin-top:14px">Correcciones respecto a la versión vigente</h4>' + (rev.length ? '<div class="table-wrap"><table class="t"><thead><tr><th>Mes</th><th>Unidad</th><th>Vigente</th><th>Nuevo</th><th>Diferencia</th></tr></thead><tbody>' + rev.map(function (c) { return '<tr><td class="l">' + esc(mesN(c.mes)) + '</td><td class="l">' + esc(c.unidadId) + '</td><td>' + esc(c.antesFmt) + '</td><td>' + esc(c.despuesFmt) + '</td><td>' + esc(c.diferenciaFmt) + '</td></tr>'; }).join('') + '</tbody></table></div>' : '<p class="small muted">Sin revisiones de cifras; ' + (p.cambiosVsVigente.length) + ' celda(s) nuevas.</p>');
+    }
+    if (p.hojasAuxiliares && p.hojasAuxiliares.length) h += '<p class="small muted" style="margin-top:8px">Hojas auxiliares (solo validación, no se suman): ' + esc(p.hojasAuxiliares.map(function (a) { return a.hoja + ' — ' + a.comprobaciones + ' comprob., ' + a.diferencias + ' dif.'; }).join(' · ')) + '</p>';
+    // Validaciones
+    var vs = p.validaciones || [];
+    var cnt = function (n) { return vs.filter(function (v) { return v.nivel === n; }).length; };
+    h += '<h4 style="margin-top:14px">Validaciones <span class="badge err">' + cnt('ERROR') + ' errores</span> <span class="badge prov">' + cnt('ADVERTENCIA') + ' advertencias</span> <span class="badge">' + cnt('INFO') + ' info</span></h4>';
+    h += vs.map(function (v, k) {
+      var ev = v.evidencia ? (v.evidencia.hoja || '') + (v.evidencia.celda ? '!' + v.evidencia.celda : v.evidencia.fila ? ' fila ' + v.evidencia.fila : '') : '';
+      return '<div class="val"><span class="lv">' + (v.nivel === 'ERROR' ? '✖ Error' : v.nivel === 'ADVERTENCIA' ? '⚠ Advertencia' : 'ℹ Info') + '</span><span>' + esc(v.mensaje) + (ev ? ' <span class="mono muted">[' + esc(ev) + ']</span>' : '') +
+        (v.nivel === 'ERROR' && v.anulable && ed && can('APROBAR_IMPORTACION') ? '<br><input data-exc="' + k + '" placeholder="Justificación para aprobar con esta excepción (mín. 10 caracteres)" style="margin-top:4px">' : '') + '</span></div>';
+    }).join('');
+    if (p.pendientesMapeo && p.pendientesMapeo.length) {
+      h += '<div class="alert"><b>Pendientes de mapeo</b> (no se reclasifican automáticamente):<ul>' + p.pendientesMapeo.map(function (m) { return '<li>' + esc(m.tipo + ' "' + m.texto + '" (' + m.fuente + ', ' + m.hoja + '!' + m.celda + ')') + (can('GESTIONAR_CATALOGO') ? ' <button class="btn sm" data-map="' + esc(JSON.stringify(m)) + '">Mapear</button>' : '') + '</li>'; }).join('') + '</ul></div>';
+    }
+    if (ed) {
+      h += '<div class="actions" style="margin-top:14px">' + (can('APROBAR_IMPORTACION') ? (p.fuente === 'POWERBI' ? '<label class="small"><input type="checkbox" id="mNoCert"> Aprobar con corte no certificado</label>' : '') + '<button class="btn pri" id="mAprobar">Aprobar y activar versión</button>' : '<span class="small muted">La aprobación la realiza el Administrador.</span>') +
+        '<button class="btn" id="mReproc">Reprocesar</button><button class="btn" id="mDesc">Descartar</button></div><div id="aprJob" style="margin-top:8px"></div>';
+    }
+    box.innerHTML = h + '</div>';
+    if (!ed) return;
+    var meta = function () { return { fechaRecepcion: $('#mRec').value, fechaEmision: $('#mEmi').value, fechaCorte: $('#mCorte').value, corteCertificado: $('#mCert').checked, anio: $('#mAnio').value, fuenteForzada: $('#mFuente').value }; };
+    $('#mUsarSug') && $('#mUsarSug').addEventListener('click', function () { $('#mCorte').value = p.corte.fechaCorteSugerida; $('#mCert').checked = false; });
+    $('#mGuardar').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_actualizarMetadatos', i.id, meta()).then(function (r) { toast(r.reprocesado ? 'Metadatos guardados; archivo reprocesado.' : 'Metadatos guardados.', true); return verPreview(i.id); }); }); });
+    $('#mReproc').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_actualizarMetadatos', i.id, { reprocesar: true, anio: $('#mAnio').value || '', fuenteForzada: $('#mFuente').value }).then(function () { toast('Archivo reprocesado.', true); return verPreview(i.id); }); }); });
+    $('#mDesc').addEventListener('click', function () {
+      modal('<h3>Descartar importación</h3><p class="small">El original se conserva; la importación no participará en consultas.</p><label class="f">Motivo<textarea id="dMot"></textarea></label><div class="actions" style="margin-top:10px"><button class="btn pri" id="dOk">Descartar</button><button class="btn" data-close>Cancelar</button></div>');
+      $('#dOk').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_descartarImportacion', i.id, $('#dMot').value).then(function () { closeModal(); toast('Importación descartada.', true); $('#preview').innerHTML = ''; listarImportaciones(); }); }); });
+    });
+    $$('[data-map]', box).forEach(function (b) { b.addEventListener('click', function () { mapearDialog(JSON.parse(b.getAttribute('data-map')), i.id); }); });
+    $('#mAprobar') && $('#mAprobar').addEventListener('click', function () {
+      var b = this;
+      var exc = $$('[data-exc]', box).filter(function (x) { return x.value.trim(); }).map(function (x) { var v = vs[Number(x.getAttribute('data-exc'))]; return { codigo: v.codigo, celda: v.evidencia ? (v.evidencia.celda || v.evidencia.fila || '') : '', justificacion: x.value.trim() }; });
+      busy(b, function () {
+        return api('api_actualizarMetadatos', i.id, { fechaRecepcion: $('#mRec').value, fechaEmision: $('#mEmi').value, fechaCorte: $('#mCorte').value, corteCertificado: $('#mCert').checked })
+          .then(function () { return api('api_aprobarImportacion', i.id, { excepciones: exc, aceptarCorteNoCertificado: $('#mNoCert') ? $('#mNoCert').checked : false, requestId: rid() }); })
+          .then(function (r) {
+            if (r.yaAprobada) { toast('La importación ya estaba aprobada.', true); return; }
+            $('#aprJob').innerHTML = jobHtml(r.trabajo);
+            var fin = function (j) {
+              if (j && j.estado === 'LISTO') { toast('Importación aprobada y vigente. Dashboard actualizado.', true); return api('api_bootstrap').then(function (bb) { applyBoot(bb); $('#v-armar').removeAttribute('data-ok'); verPreview(i.id); listarImportaciones(); }); }
+              if (j && j.estado === 'ERROR') toast('La aprobación falló: ' + j.error + '. Puede reintentarse; no quedó vigente.');
+            };
+            if (r.trabajo.estado === 'LISTO' || r.trabajo.estado === 'ERROR') return fin(r.trabajo);
+            return pollJob(r.trabajo.id, function (j) { $('#aprJob').innerHTML = jobHtml(j); }).then(fin);
+          });
+      });
+    });
+  }
+  function mapearDialog(m, importId) {
+    var comps = { TESORERIA: [['CAT.CAT', 'Catastro'], ['CPM.CPM', 'Contribución por Mejoras'], ['GM.SP', 'Gestión de la Mora — Servicios Públicos'], ['GM.ICS', 'Gestión de la Mora — Industria, Comercio y Servicios'], ['GM.MORA', 'Gestión de la Mora — Total de la Mora'], ['IP.IP', 'Impuesto Personal'], ['PC.PC', 'Permisos de Construcción'], ['PMU.PMU', 'Publicidad y Mobiliario Urbano']],
+      POWERBI: [['CAT.BI', 'Catastro'], ['CPM.BI', 'Contribución por Mejoras'], ['GM.BI', 'Gestión de la Mora (agrupada)'], ['IP.BI', 'Impuesto Personal'], ['PC.BI', 'Permisos de Construcción'], ['PMU.BI', 'Publicidad y Mobiliario Urbano']] }[m.fuente];
+    modal('<h3>Mapear "' + esc(m.texto) + '"</h3><p class="small muted">El texto original se conserva. El mapeo queda en el historial del catálogo.</p><div class="form"><label class="f">Asignar a<select id="mpC">' + comps.map(function (c) { return '<option value="' + c[0] + '">' + esc(c[1]) + '</option>'; }).join('') + '</select></label><label class="f">Motivo<input id="mpM"></label></div><div class="actions" style="margin-top:12px"><button class="btn pri" id="mpOk">Guardar y reprocesar</button><button class="btn" data-close>Cancelar</button></div>');
+    $('#mpOk').addEventListener('click', function () {
+      var b = this;
+      busy(b, function () {
+        return api('api_adminGuardarAlias', { fuente: m.fuente, tipo: m.tipo === 'UNIDAD' ? 'UNIDAD' : 'SECCION', texto: m.texto, componente: $('#mpC').value, motivo: $('#mpM').value })
+          .then(function () { return api('api_actualizarMetadatos', importId, { reprocesar: true }); })
+          .then(function () { closeModal(); toast('Alias guardado y archivo reprocesado.', true); return verPreview(importId); });
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------ VISTA: Histórico
+  function vHistorico() {
+    var el = $('#v-historico');
+    if (!el.getAttribute('data-ok')) {
+      el.setAttribute('data-ok', '1');
+      el.innerHTML = '<div class="view-head"><div><h2>Histórico de fuentes</h2><p class="muted">Todas las importaciones y sus versiones. Nunca se eliminan al cargar un mes nuevo.</p></div></div>' +
+        '<div class="card"><div class="form"><label class="f">Año<input type="number" id="hAnio"></label><label class="f">Fuente<select id="hFuente"><option value="">Todas</option><option>TESORERIA</option><option>POWERBI</option><option>DOCUMENTO</option></select></label>' +
+        '<label class="f">Estado<select id="hEstado"><option value="">Todos</option><option>APROBADA</option><option>PREVISUALIZADA</option><option>REVOCADA</option><option>DESCARTADA</option><option>ERROR</option><option>REFERENCIA</option></select></label>' +
+        '<label class="f">Corte desde<input type="date" id="hDesde"></label><label class="f">Corte hasta<input type="date" id="hHasta"></label><label class="f">Texto / hash<input id="hTexto"></label></div>' +
+        '<div class="actions" style="margin-top:10px"><button class="btn pri" id="hBuscar">Buscar</button><button class="btn" id="hComparar">Comparar seleccionadas (2)</button></div></div><div id="hRes"></div><div id="hDet"></div>';
+      $('#hBuscar').addEventListener('click', function () { var b = this; busy(b, buscarHist); });
+      $('#hComparar').addEventListener('click', function () {
+        var sel = $$('[data-sel]:checked').map(function (x) { return x.value; });
+        if (sel.length !== 2) return toast('Seleccione exactamente dos importaciones.');
+        var b = this;
+        busy(b, function () {
+          return api('api_compararVersiones', sel[0], sel[1]).then(function (r) {
+            $('#hDet').innerHTML = '<div class="card"><h3>Comparación ' + esc(r.a.id) + ' → ' + esc(r.b.id) + ' (' + r.cambios + ' cambios)</h3><div class="table-wrap"><table class="t"><thead><tr><th>Año</th><th>Mes</th><th>Unidad</th><th>' + esc(r.a.id) + '</th><th>' + esc(r.b.id) + '</th><th>Diferencia</th></tr></thead><tbody>' +
+              r.filas.map(function (f) { return '<tr' + (f.cambio ? ' style="font-weight:600"' : '') + '><td class="l">' + f.anio + '</td><td class="l">' + esc(mesN(f.mes)) + '</td><td class="l">' + esc(f.unidadId) + '</td><td>' + esc(f.a) + '</td><td>' + esc(f.b) + '</td><td>' + esc(f.dif) + (f.cambio ? ' ●' : '') + '</td></tr>'; }).join('') + '</tbody></table></div></div>';
+          });
+        });
+      });
+    }
+    buscarHist();
+  }
+  function buscarHist() {
+    var q = { anio: $('#hAnio').value, fuente: $('#hFuente').value, estado: $('#hEstado').value, texto: $('#hTexto').value, corteDesde: $('#hDesde').value, corteHasta: $('#hHasta').value };
+    return api('api_historico', q).then(function (rows) {
+      $('#hRes').innerHTML = '<div class="card">' + (rows.length ? '<div class="table-wrap"><table class="t"><thead><tr><th></th><th>Importación</th><th>Archivo</th><th>Fuente</th><th>Año</th><th>Meses</th><th>Recepción</th><th>Corte</th><th>Rev.</th><th>Estado</th><th>Celdas vigentes</th><th>Acciones</th></tr></thead><tbody>' +
+        rows.map(function (r) {
+          return '<tr><td><input type="checkbox" data-sel value="' + esc(r.id) + '" aria-label="Seleccionar ' + esc(r.id) + '"></td><td class="l mono">' + esc(r.id) + '</td><td class="l">' + esc(r.nombreArchivo) + '</td><td>' + esc(r.fuente) + '</td><td>' + esc(r.anio || '') + '</td><td>' + esc((r.mesesCubiertos || []).join(',')) + '</td><td>' + fmtF(r.fechaRecepcion) + '</td><td>' + (r.fechaCorte ? fmtF(r.fechaCorte) + (r.corteCertificado ? '' : ' *') : '—') + '</td><td>' + esc(r.revision) + '</td><td>' + estadoBadge(r.estado) + '</td><td>' + esc(r.celdasVigentes) + '</td>' +
+            '<td class="l"><div class="actions"><button class="btn sm" data-det="' + esc(r.id) + '">Detalle</button>' + (r.estado === 'APROBADA' ? '<button class="btn sm" data-usar="' + esc(r.id) + '">Consultar con esta versión</button>' + (can('SELECCIONAR_VERSION') ? '<button class="btn sm" data-vig="' + esc(r.id) + '">Fijar vigente</button><button class="btn sm" data-rev="' + esc(r.id) + '">Revocar</button>' : '') : '') + '</div></td></tr>';
+        }).join('') + '</tbody></table></div><p class="small muted">* corte no certificado</p>' : '<div class="empty">Sin resultados.</div>') + '</div>';
+      $$('[data-det]').forEach(function (b) { b.addEventListener('click', function () { verPreview(b.getAttribute('data-det'), $('#hDet')); }); });
+      $$('[data-usar]').forEach(function (b) { b.addEventListener('click', function () { S.filtrosActuales = Object.assign(defaultFiltros(), { modoA: 'REPORTE_UNICO', importIdA: b.getAttribute('data-usar') }); $('#v-armar').removeAttribute('data-ok'); show('armar'); toast('Lado A configurado con la versión seleccionada. Presione Generar.', true); }); });
+      $$('[data-vig]').forEach(function (b) { b.addEventListener('click', function () { motivoDialog('Fijar como vigente (selección manual)', 'Se fija para todos sus meses y unidades. La selección anterior queda en el historial.', function (mot) { return api('api_adminSeleccionarVersion', { importId: b.getAttribute('data-vig'), unidadId: '*', motivo: mot }); }); }); });
+      $$('[data-rev]').forEach(function (b) { b.addEventListener('click', function () { motivoDialog('Revocar importación', 'Deja de ser elegible; sus datos y el original se conservan.', function (mot) { return api('api_revocarImportacion', b.getAttribute('data-rev'), mot); }); }); });
+    });
+  }
+  function motivoDialog(titulo, texto, fn) {
+    modal('<h3>' + esc(titulo) + '</h3><p class="small">' + esc(texto) + '</p><label class="f">Motivo (mín. 10 caracteres)<textarea id="moT"></textarea></label><div class="actions" style="margin-top:10px"><button class="btn pri" id="moOk">Confirmar</button><button class="btn" data-close>Cancelar</button></div>');
+    $('#moOk').addEventListener('click', function () { var b = this; busy(b, function () { return fn($('#moT').value).then(function () { closeModal(); toast('Cambio registrado.', true); buscarHist(); }); }); });
+  }
+
+  // ------------------------------------------------------------------ VISTA: Conciliación
+  function vConciliacion() {
+    var el = $('#v-conciliacion');
+    if (el.getAttribute('data-ok')) return;
+    el.setAttribute('data-ok', '1');
+    var u0 = S.boot.ultimoCorte || { anio: Number(S.boot.config.hoy.slice(0, 4)), mes: 1 };
+    var u = { anio: u0.anio, mes: ultimoMes('CIERRE_OFICIAL', u0.anio) || u0.mes };
+    el.innerHTML = '<div class="view-head"><div><h2>Conciliación BI vs Tesorería</h2><p class="muted">Cruce por unidad canónica del mismo año y mes. Es informativa: no exige que la diferencia sea cero.</p></div></div>' +
+      '<div class="card"><div class="form"><label class="f">Año<input type="number" id="cAnio" value="' + u.anio + '"></label><label class="f">Mes<select id="cMes">' + MESES.map(function (m, i) { return '<option value="' + (i + 1) + '"' + (i + 1 === u.mes ? ' selected' : '') + '>' + m + '</option>'; }).join('') + '</select></label>' +
+      '<label class="f">Cierre Tesorería<select id="cT"><option value="">Vigente del mes</option></select></label><label class="f">Reporte BI<select id="cB"><option value="">Automático (último antes del cierre)</option></select></label></div>' +
+      '<div class="actions" style="margin-top:10px"><button class="btn pri" id="cGen">Conciliar</button><button class="btn dark" id="cXlsx">Exportar Excel</button><button class="btn dark" id="cPdf">Exportar PDF</button></div><div id="cJob"></div></div><div id="cRes"></div>';
+    var run = function (btn) {
+      return busy(btn, function () {
+        return api('api_conciliacion', { anio: $('#cAnio').value, mes: $('#cMes').value, tId: $('#cT').value, biId: $('#cB').value }).then(function (r) {
+          S.concSnapshot = r.ajuste ? r.snapshotId : null;
+          var fill = function (sel, fuente, cur) { var s = $(sel); var first = s.options[0].outerHTML; s.innerHTML = first + r.candidatos.filter(function (c) { return c.fuente === fuente; }).map(function (c) { return '<option value="' + esc(c.id) + '"' + (c.id === cur ? ' selected' : '') + '>' + esc(c.id + ' · rec. ' + fmtF(c.recepcion) + (c.corte ? ' · corte ' + fmtF(c.corte) : '') + ' · r' + c.revision) + '</option>'; }).join(''); };
+          fill('#cT', 'TESORERIA', $('#cT').value); fill('#cB', 'POWERBI', $('#cB').value);
+          $('#cRes').innerHTML = r.ajuste ? coberturaHtml(r.info) + ajusteHtml(r.ajuste) + (r.chart ? '<div class="card chart">' + r.chart + '</div>' : '') : '<div class="card"><div class="alert">' + esc(r.info ? r.info.motivo : 'Sin datos para conciliar.') + '</div>' + (r.info && r.info.sugeridoId ? '<p class="small">BI disponible: <b>' + esc(r.info.sugeridoId) + '</b> (recibido después del cierre: comparación retrospectiva). <button class="btn sm" id="cUsarSug">Comparar explícitamente con este BI</button></p>' : '') + '</div>';
+          if ($('#cUsarSug')) $('#cUsarSug').addEventListener('click', function () { $('#cB').value = r.info.sugeridoId; run($('#cGen')); });
+        });
+      });
+    };
+    $('#cGen').addEventListener('click', function () { run(this); });
+    ['cXlsx', 'cPdf'].forEach(function (id) {
+      $('#' + id).addEventListener('click', function () {
+        if (!S.concSnapshot) return toast('Genere primero una conciliación con resultados.');
+        solicitarReporte(this, { tipo: 'CONCILIACION', formato: id === 'cPdf' ? 'PDF' : 'XLSX', snapshotId: S.concSnapshot }, $('#cJob'));
+      });
+    });
+    run($('#cGen'));
+  }
+
+  // ------------------------------------------------------------------ VISTA: Reportes
+  function vReportes() {
+    var el = $('#v-reportes');
+    if (!el.getAttribute('data-ok')) {
+      el.setAttribute('data-ok', '1');
+      var u0 = S.boot.ultimoCorte || { anio: Number(S.boot.config.hoy.slice(0, 4)), mes: 1 };
+      var u = { anio: u0.anio, mes: ultimoMes('CIERRE_OFICIAL', u0.anio) || u0.mes };
+      el.innerHTML = '<div class="view-head"><div><h2>Reportes y descargas</h2><p class="muted">Genere y descargue reportes desde datos ya aprobados. Cada generación crea un archivo nuevo versionado con su manifiesto (nunca se sobrescribe). Los reportes municipales son compartidos; las exportaciones de dashboard son personales. No se envían correos ni entregas automáticas.</p></div></div>' +
+        (can('GENERAR_REPORTE_MUNICIPAL') ? '<div class="card"><h3>Reporte municipal estándar</h3><p class="small muted">Portada, ingreso mensual, acumulado, acumulado vs meta anual, ajuste (si hay dos fuentes) y una gráfica: acumulado vs meta anual.</p><div class="form"><label class="f">Año<input type="number" id="rAnio" value="' + u.anio + '"></label><label class="f">Mes<select id="rMes">' + MESES.map(function (m, i) { return '<option value="' + (i + 1) + '"' + (i + 1 === u.mes ? ' selected' : '') + '>' + m + '</option>'; }).join('') + '</select></label>' +
+          '<label class="f">Fuente<select id="rModo"><option value="CIERRE_OFICIAL">Cierre oficial (Tesorería)</option><option value="CONSOLIDADO">Consolidado disponible</option><option value="AVANCE_BI">Avance BI (provisional)</option></select></label>' +
+          '<label class="f">BI para el ajuste<select id="rBi"><option value="">Automático</option>' + S.boot.importaciones.filter(function (i) { return i.fuente === 'POWERBI'; }).map(function (i) { return '<option value="' + esc(i.id) + '">' + esc(i.anio + ' · meses ' + (i.meses || []).join(',') + ' · rec. ' + fmtF(i.recepcion)) + '</option>'; }).join('') + '</select></label></div>' +
+          '<div class="actions" style="margin-top:10px"><button class="btn pri" id="rPdf">Generar PDF municipal</button><button class="btn dark" id="rXlsx">Generar Excel</button></div><div id="repJob" style="margin-top:8px"></div></div>' : '') +
+        '<div class="card"><div class="view-head" style="margin:0 0 8px"><h3>Trabajos y archivos generados</h3><button class="btn sm" id="rRef">Actualizar</button></div><div id="rList">' + skel(4) + '</div></div>';
+      var mk = function (fmt) { return { tipo: 'MUNICIPAL', formato: fmt, filtros: { modoA: $('#rModo').value, modoB: 'CIERRE_OFICIAL', anio: Number($('#rAnio').value), mes: Number($('#rMes').value), incluirAjuste: true, ajusteBiId: $('#rBi').value } }; };
+      if ($('#rPdf')) { $('#rPdf').addEventListener('click', function () { solicitarReporte(this, mk('PDF')).then(listarReportes); }); $('#rXlsx').addEventListener('click', function () { solicitarReporte(this, mk('XLSX')).then(listarReportes); }); }
+      $('#rRef').addEventListener('click', function () { var b = this; busy(b, listarReportes); });
+    }
+    listarReportes();
+  }
+  function listarReportes() {
+    return api('api_listarReportes', {}).then(function (r) {
+      var h = '';
+      if (r.trabajos.length) h += '<h4>Trabajos en curso o con error</h4>' + r.trabajos.map(function (j) { return '<div class="card" style="box-shadow:none;border:1px solid var(--borde)"><div class="small mono">' + esc(j.id) + ' · ' + esc(j.creadoEn) + '</div>' + jobHtml(j) + '<div class="actions" style="margin-top:6px">' + (j.estado === 'ERROR' && can('ADMINISTRAR') ? '<button class="btn sm" data-retry="' + esc(j.id) + '">Reintentar</button>' : '') + (j.estado === 'PENDIENTE' || j.estado === 'PROCESANDO' ? '<button class="btn sm" data-cancel="' + esc(j.id) + '">Cancelar</button>' : '') + '</div></div>'; }).join('');
+      h += r.reportes.length ? '<div class="table-wrap"><table class="t"><thead><tr><th>Archivo</th><th>Tipo</th><th>Periodo</th><th>Fuente</th><th>Estado</th><th>Autor</th><th>Creado</th><th>Manifiesto</th><th></th></tr></thead><tbody>' +
+        r.reportes.map(function (x) { return '<tr><td class="l">' + esc(x.nombreArchivo) + '</td><td>' + esc(x.tipo + ' ' + x.formato) + '</td><td>' + esc(x.periodo) + '</td><td>' + esc(x.modo) + '</td><td>' + estadoBadge(x.estado) + ' <span class="badge" title="' + (x.visibilidad === 'COMPARTIDO' ? 'Visible para todos los usuarios activos' : 'Visible para su autor y el Administrador') + '">' + (x.visibilidad === 'COMPARTIDO' ? 'Compartido' : 'Personal') + '</span></td><td class="l">' + esc(x.autor) + '</td><td>' + esc(x.creadoEn) + '</td><td class="mono">' + esc(x.manifiestoHash) + '</td><td class="l"><div class="actions">' + (x.descargable ? '<button class="btn sm dark" data-dl="' + esc(x.id) + '">Descargar</button>' : '<span class="small muted">en proceso</span>') + ((x.estado === 'BORRADOR' || x.estado === 'GENERADO') && x.tipo === 'MUNICIPAL' && can('EMITIR_REPORTE') ? '<button class="btn sm" data-emit="' + esc(x.id) + '" title="Marca institucional opcional; no condiciona la descarga">Marcar emitido</button>' : '') + '</div></td></tr>'; }).join('') + '</tbody></table></div>' : '<div class="empty">Aún no hay archivos generados.</div>';
+      $('#rList').innerHTML = h;
+      $$('[data-dl]', $('#rList')).forEach(function (b) { b.addEventListener('click', function () { busy(b, function () { return descargar(b.getAttribute('data-dl')); }); }); });
+      $$('[data-emit]', $('#rList')).forEach(function (b) { b.addEventListener('click', function () { busy(b, function () { return api('api_emitirReporte', b.getAttribute('data-emit')).then(function () { toast('Reporte marcado como emitido.', true); return listarReportes(); }); }); }); });
+      $$('[data-retry]', $('#rList')).forEach(function (b) { b.addEventListener('click', function () { busy(b, function () { return api('api_adminReintentarTrabajo', b.getAttribute('data-retry')).then(listarReportes); }); }); });
+      $$('[data-cancel]', $('#rList')).forEach(function (b) { b.addEventListener('click', function () { busy(b, function () { return api('api_cancelarTrabajo', b.getAttribute('data-cancel')).then(listarReportes); }); }); });
+    }).catch(function (e) { $('#rList').innerHTML = '<div class="alert">' + esc(e.mensaje) + '</div>'; });
+  }
+
+  // ------------------------------------------------------------------ VISTA: Administración
+  var ADM_TABS = [['diag', 'Diagnóstico'], ['usuarios', 'Usuarios y roles'], ['catalogo', 'Catálogo y mapeos'], ['refs', 'Referencias'], ['versiones', 'Versiones vigentes'], ['trabajos', 'Trabajos'], ['bitacora', 'Bitácora'], ['config', 'Configuración'], ['mant', 'Respaldo y mantenimiento']];
+  function vAdmin() {
+    var el = $('#v-admin');
+    if (!el.getAttribute('data-ok')) {
+      el.setAttribute('data-ok', '1');
+      el.innerHTML = '<div class="view-head"><div><h2>Administración</h2></div></div><div class="card"><div class="tabs" id="admTabs">' + ADM_TABS.map(function (t, i) { return '<button data-a="' + t[0] + '"' + (i === 0 ? ' class="on"' : '') + '>' + t[1] + '</button>'; }).join('') + '</div><div id="admBody"></div></div>';
+      $$('#admTabs button').forEach(function (b) { b.addEventListener('click', function () { $$('#admTabs button').forEach(function (x) { x.classList.toggle('on', x === b); }); admTab(b.getAttribute('data-a')); }); });
+    }
+    admTab($('#admTabs button.on').getAttribute('data-a'));
+  }
+  function tbl(headers, rows) { return '<div class="table-wrap"><table class="t"><thead><tr>' + headers.map(function (h) { return '<th>' + esc(h) + '</th>'; }).join('') + '</tr></thead><tbody>' + rows.join('') + '</tbody></table></div>'; }
+  function td(v, l) { return '<td' + (l ? ' class="l"' : '') + '>' + esc(v) + '</td>'; }
+  function admTab(t) {
+    var body = $('#admBody'); body.innerHTML = skel(6);
+    var fail = function (e) { body.innerHTML = '<div class="alert">' + esc(e.mensaje) + '</div>'; };
+    if (t === 'diag') return api('api_adminDiagnostico').then(function (d) {
+      body.innerHTML = tbl(['Prueba', 'Estado', 'Detalle'], d.pruebas.map(function (p) { return '<tr>' + td(p.prueba, 1) + '<td><span class="badge ' + (p.estado === 'PASS' ? 'ok' : 'err') + '">' + p.estado + '</span></td>' + td(p.detalle, 1) + '</tr>'; })) +
+        '<h4 style="margin-top:14px">Métricas (7 días)</h4>' + (d.metricas.length ? tbl(['Operación', 'n', 'p50 ms', 'p95 ms', 'máx ms', 'fallas', 'caché HIT'], d.metricas.map(function (m) { return '<tr>' + td(m.operacion, 1) + td(m.n) + td(m.p50) + td(m.p95) + td(m.max) + td(m.fallas) + td(m.cacheHits) + '</tr>'; })) : '<p class="small muted">Sin métricas persistidas aún (el disparador las vuelca cada 5 min).</p>') +
+        '<p class="small muted">' + esc(d.cuotas) + ' · Revisión de datos ' + esc(d.revisionDatos) + ' · Versión ' + esc(d.version.version) + '</p>';
+    }).catch(fail);
+    if (t === 'usuarios') return api('api_adminUsuarios').then(function (us) {
+      body.innerHTML = tbl(['Correo', 'Nombre', 'Rol', 'Activo', 'Actualizado'], us.map(function (u) { var ok = u.rol === 'ADMIN' || u.rol === 'GERENTE'; return '<tr>' + td(u.email, 1) + td(u.nombre, 1) + '<td>' + (ok ? esc(ROL_N[u.rol]) : '<span class="badge err" title="Sin acceso hasta revisión">' + esc(u.rol) + ' (no reconocido)</span>') + '</td>' + td(u.activo ? 'Sí' : 'No') + td(u.actualizadoEn || u.creadoEn) + '</tr>'; })) +
+        '<h4 style="margin-top:14px">Agregar o modificar</h4><div class="form"><label class="f">Correo<input id="uE"></label><label class="f">Nombre<input id="uN"></label><label class="f">Rol<select id="uR"><option value="GERENTE">Gerente</option><option value="ADMIN">Administrador</option></select></label><label class="f">Activo<select id="uA"><option value="1">Sí</option><option value="0">No</option></select></label><label class="f">Motivo<input id="uM"></label></div><div class="actions" style="margin-top:10px"><button class="btn pri" id="uOk">Guardar usuario</button></div>' +
+        '<p class="small muted">Gerente: consulta todas las unidades e históricos, arma dashboards y genera/descarga reportes. Administrador: además carga, aprueba, configura y administra. El correo debe ser la cuenta de Google con la que la persona verifica su identidad; no recibe acceso a las carpetas de Drive.</p>';
+      $('#uOk').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_adminGuardarUsuario', { email: $('#uE').value, nombre: $('#uN').value, rol: $('#uR').value, activo: $('#uA').value === '1', motivo: $('#uM').value }).then(function () { toast('Usuario guardado.', true); admTab('usuarios'); }); }); });
+    }).catch(fail);
+    if (t === 'catalogo') return api('api_adminCatalogo').then(function (c) {
+      body.innerHTML = '<h4>Unidades canónicas</h4>' + tbl(['ID', 'Nombre', 'Orden', 'Activo'], c.unidades.map(function (u) { return '<tr>' + td(u.id, 1) + td(u.nombre, 1) + td(u.orden) + td(u.activo ? 'Sí' : 'No') + '</tr>'; })) +
+        '<h4 style="margin-top:14px">Alias por fuente</h4>' + tbl(['Fuente', 'Tipo', 'Texto', 'Componente', 'Activo', ''], c.alias.map(function (a) { return '<tr>' + td(a.fuente) + td(a.tipo) + td(a.texto, 1) + td(a.componente) + td(a.activo ? 'Sí' : 'No') + '<td>' + (a.activo ? '<button class="btn sm" data-off="' + esc(a.id) + '">Desactivar</button>' : '') + '</td></tr>'; })) +
+        '<h4 style="margin-top:14px">Equivalencias de tributos entre fuentes</h4><p class="small muted">Vacías por defecto: el sistema no infiere equivalencias (p. ej. Tesorería 10 ↔ BI 1001 solo si usted la define).</p>' + tbl(['Tesorería', 'Power BI', 'Unidad', 'Nota', 'Activo'], c.equivalencias.map(function (e) { return '<tr>' + td(e.codigoTesoreria) + td(e.codigoPowerBI) + td(e.unidadId) + td(e.nota, 1) + td(e.activo ? 'Sí' : 'No') + '</tr>'; })) +
+        '<div class="form" style="margin-top:8px"><label class="f">Código Tesorería<input id="eqT"></label><label class="f">Código BI<input id="eqB"></label><label class="f">Unidad<select id="eqU">' + S.boot.unidades.map(function (u) { return '<option value="' + u.id + '">' + esc(u.nombre) + '</option>'; }).join('') + '</select></label><label class="f">Nota / evidencia<input id="eqN"></label></div><div class="actions" style="margin-top:8px"><button class="btn" id="eqOk">Agregar equivalencia</button></div>' +
+        '<h4 style="margin-top:14px">Historial del catálogo</h4>' + tbl(['Fecha', 'Usuario', 'Entidad', 'ID', 'Acción', 'Antes', 'Después', 'Motivo'], c.historial.map(function (hh) { return '<tr>' + td(hh.ts) + td(hh.usuario, 1) + td(hh.entidad) + td(hh.entidadId, 1) + td(hh.accion) + td(hh.antes, 1) + td(hh.despues, 1) + td(hh.motivo, 1) + '</tr>'; }));
+      $$('[data-off]', body).forEach(function (b) { b.addEventListener('click', function () { busy(b, function () { return api('api_adminDesactivarAlias', b.getAttribute('data-off'), 'Desactivado desde administración').then(function () { admTab('catalogo'); }); }); }); });
+      $('#eqOk').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_adminGuardarEquivalencia', { codigoTesoreria: $('#eqT').value, codigoPowerBI: $('#eqB').value, unidadId: $('#eqU').value, nota: $('#eqN').value }).then(function () { admTab('catalogo'); }); }); });
+    }).catch(fail);
+    if (t === 'refs') return api('api_adminReferencias').then(function (rs) {
+      body.innerHTML = '<p class="small muted">Bases de referencia (no son cierres fuente). Las del PDF ejemplo se rotulan "no contrastadas" hasta validarlas contra los cierres de cada año. Nunca se convierten en meses.</p><div class="actions"><button class="btn dark" id="rfPdf">Cargar referencias del PDF ejemplo</button></div>' +
+        tbl(['ID', 'Año', 'Tipo', 'Mes', 'Unidad', 'Importe', 'Origen', 'Estado', ''], rs.map(function (r) { return '<tr>' + td(r.id, 1) + td(r.anio) + td(r.tipo) + td(r.mes || '') + td(r.unidadId) + td(r.fmt) + td(r.origen, 1) + td(r.estado) + '<td><div class="actions"><button class="btn sm" data-val="' + esc(r.id) + '">Validar</button><button class="btn sm" data-anu="' + esc(r.id) + '">Anular</button></div></td></tr>'; })) +
+        '<h4 style="margin-top:14px">Agregar referencia</h4><div class="form"><label class="f">Año<input id="nrA" type="number"></label><label class="f">Tipo<select id="nrT"><option>ANUAL</option><option>ACUM</option><option>MES</option></select></label><label class="f">Mes (MES/ACUM)<input id="nrM" type="number" min="1" max="12"></label><label class="f">Unidad<select id="nrU">' + S.boot.unidades.map(function (u) { return '<option value="' + u.id + '">' + esc(u.nombre) + '</option>'; }).join('') + '<option value="TOTAL">TOTAL</option></select></label><label class="f">Importe (L)<input id="nrI"></label><label class="f">Documento de origen<input id="nrO"></label></div><div class="actions" style="margin-top:8px"><button class="btn" id="nrOk">Agregar</button></div>';
+      $('#rfPdf').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_adminCargarReferenciasPDF').then(function (r) { toast(r.agregadas + ' referencias agregadas.', true); admTab('refs'); }); }); });
+      $$('[data-val],[data-anu]', body).forEach(function (b) {
+        b.addEventListener('click', function () {
+          var est = b.hasAttribute('data-val') ? 'VALIDADA' : 'ANULADA', id = b.getAttribute('data-val') || b.getAttribute('data-anu');
+          modal('<h3>' + (est === 'VALIDADA' ? 'Validar' : 'Anular') + ' referencia</h3><label class="f">Evidencia / nota<textarea id="rvN" placeholder="Ej.: contrastado con cierre de Tesorería diciembre 2025, archivo …"></textarea></label><div class="actions" style="margin-top:10px"><button class="btn pri" id="rvOk">Confirmar</button><button class="btn" data-close>Cancelar</button></div>');
+          $('#rvOk').addEventListener('click', function () { var bb = this; busy(bb, function () { return api('api_adminValidarReferencia', id, est, $('#rvN').value).then(function () { closeModal(); admTab('refs'); }); }); });
+        });
+      });
+      $('#nrOk').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_adminAgregarReferencia', { anio: $('#nrA').value, tipo: $('#nrT').value, mes: $('#nrM').value, unidadId: $('#nrU').value, importe: $('#nrI').value, origen: $('#nrO').value }).then(function () { admTab('refs'); }); }); });
+    }).catch(fail);
+    if (t === 'versiones') {
+      body.innerHTML = '<div class="form"><label class="f">Año<input type="number" id="vvA" value="' + esc((S.boot.ultimoCorte || {}).anio || '') + '"></label><label class="f">Fuente<select id="vvF"><option>TESORERIA</option><option>POWERBI</option></select></label><label class="f"><span><input type="checkbox" id="vvH"> Incluir historial</span></label></div><div class="actions" style="margin-top:8px"><button class="btn pri" id="vvGo">Consultar</button><button class="btn" id="vvAuto">Restaurar selección automática</button></div><div id="vvRes" style="margin-top:10px"></div>';
+      var go = function (b) { return busy(b, function () { return api('api_adminVigentes', { anio: $('#vvA').value, fuente: $('#vvF').value, historial: $('#vvH').checked }).then(function (rows) { $('#vvRes').innerHTML = tbl(['Año', 'Mes', 'Unidad', 'Fuente', 'Importación', 'Modo', 'Desde', 'Hasta', 'Usuario', 'Motivo'], rows.map(function (v) { return '<tr>' + td(v.anio) + td(mesN(v.mes)) + td(v.unidadId) + td(v.fuente) + td(v.importId, 1) + td(v.modo) + td(v.vigenteDesde) + td(v.vigenteHasta || 'vigente') + td(v.usuario, 1) + td(v.motivo, 1) + '</tr>'; })) + '<p class="small muted">Para fijar manualmente una versión use Histórico de fuentes → "Fijar vigente".</p>'; }); }); };
+      $('#vvGo').addEventListener('click', function () { go(this); });
+      $('#vvAuto').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_adminRestaurarSeleccionAutomatica', { anio: $('#vvA').value, fuente: $('#vvF').value }).then(function (r) { toast('Selección automática restaurada (' + r.manualesCerradas + ' manuales cerradas).', true); }); }); });
+      return go($('#vvGo'));
+    }
+    if (t === 'trabajos') return api('api_adminTrabajos').then(function (js) {
+      body.innerHTML = tbl(['ID', 'Tipo', 'Estado', 'Progreso', 'Paso', 'Intentos', 'Error', 'Responsable', 'Creado', ''], js.map(function (j) { return '<tr>' + td(j.id, 1) + td(j.tipo) + td(j.estado) + td(j.progreso + '%') + td(j.paso, 1) + td(j.intentos) + td(j.error, 1) + td(j.responsable, 1) + td(j.creadoEn) + '<td>' + (j.estado === 'ERROR' ? '<button class="btn sm" data-r="' + esc(j.id) + '">Reintentar</button>' : '') + (j.estado === 'PENDIENTE' || j.estado === 'PROCESANDO' ? '<button class="btn sm" data-c="' + esc(j.id) + '">Cancelar</button>' : '') + '</td></tr>'; }));
+      $$('[data-r]', body).forEach(function (b) { b.addEventListener('click', function () { busy(b, function () { return api('api_adminReintentarTrabajo', b.getAttribute('data-r')).then(function () { admTab('trabajos'); }); }); }); });
+      $$('[data-c]', body).forEach(function (b) { b.addEventListener('click', function () { busy(b, function () { return api('api_cancelarTrabajo', b.getAttribute('data-c')).then(function () { admTab('trabajos'); }); }); }); });
+    }).catch(fail);
+    if (t === 'bitacora') {
+      var hoy = S.boot.config.hoy;
+      body.innerHTML = '<div class="form"><label class="f">Año<input type="number" id="bA" value="' + hoy.slice(0, 4) + '"></label><label class="f">Mes<input type="number" id="bM" min="1" max="12" value="' + Number(hoy.slice(5, 7)) + '"></label><label class="f">Filtro<input id="bF" placeholder="correo, acción, ID…"></label></div><div class="actions" style="margin-top:8px"><button class="btn pri" id="bGo">Consultar</button></div><div id="bRes" style="margin-top:10px"></div>';
+      var gb = function (b) { return busy(b, function () { return api('api_adminAuditoria', { anio: $('#bA').value, mes: $('#bM').value, filtro: $('#bF').value }).then(function (r) { $('#bRes').innerHTML = '<p class="small muted">' + r.total + ' eventos (más recientes primero). "CLIC_DESCARGA" es un clic observado; "ENLACE_ENTREGADO" significa contenido enviado al navegador. Ninguno confirma una descarga completada.</p>' + tbl(['Fecha', 'Usuario', 'Rol', 'Acción', 'Entidad', 'ID', 'Resultado', 'ms', 'Correlación', 'Detalle'], r.filas.map(function (a) { return '<tr>' + td(a.ts) + td(a.email, 1) + td(a.rol) + td(a.accion) + td(a.entidad) + td(a.entidadId, 1) + td(a.resultado) + td(a.ms) + td(a.correlationId) + '<td class="l mono" style="max-width:420px;white-space:normal">' + esc(String(a.detalle).slice(0, 400)) + '</td></tr>'; })); }); }); };
+      $('#bGo').addEventListener('click', function () { gb(this); });
+      return gb($('#bGo'));
+    }
+    if (t === 'config') return api('api_adminConfiguracion').then(function (cs) {
+      body.innerHTML = tbl(['Clave', 'Valor', 'Descripción', 'Actualizado', ''], cs.map(function (c) { return '<tr>' + td(c.clave, 1) + '<td class="l"><input data-k="' + esc(c.clave) + '" value="' + esc(c.valor) + '"></td>' + td(c.descripcion, 1) + td((c.actualizadoPor || '') + ' ' + (c.actualizadoEn || '')) + '<td><button class="btn sm" data-save="' + esc(c.clave) + '">Guardar</button></td></tr>'; }));
+      $$('[data-save]', body).forEach(function (b) { b.addEventListener('click', function () { var k = b.getAttribute('data-save'); busy(b, function () { return api('api_adminGuardarConfiguracion', k, $('[data-k="' + k + '"]', body).value).then(function () { toast('Configuración guardada.', true); }); }); }); });
+    }).catch(fail);
+    if (t === 'mant') {
+      body.innerHTML = '<div class="grid g3"><div><h4>Respaldo</h4><p class="small muted">Copia el libro principal y las particiones de observaciones a Respaldos/&lt;fecha&gt;.</p><button class="btn dark" id="mtB">Generar respaldo</button></div>' +
+        '<div><h4>Reconstruir agregados</h4><p class="small muted">Recalcula AGREGADOS del año desde OBSERVACIONES sin tocar el historial.</p><input type="number" id="mtA" value="' + esc((S.boot.ultimoCorte || {}).anio || '') + '"><button class="btn dark" id="mtR" style="margin-top:6px">Reconstruir</button></div>' +
+        '<div><h4>Verificar consistencia</h4><p class="small muted">Commit, conteos, sumas observaciones = agregados, vigentes únicas, huérfanas.</p><button class="btn dark" id="mtC">Verificar</button></div></div><div id="mtRes" style="margin-top:12px"></div>';
+      $('#mtB').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_adminRespaldo').then(function (j) { $('#mtRes').innerHTML = jobHtml(j) + (j.resultado ? '<p class="small">Carpeta ' + esc(j.resultado.carpeta) + ': ' + esc(j.resultado.archivos.join(', ')) + '</p>' : ''); }); }); });
+      $('#mtR').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_adminReconstruirAgregados', $('#mtA').value).then(function (j) { $('#mtRes').innerHTML = jobHtml(j) + (j.resultado ? '<p class="small">' + esc(j.resultado.filas) + ' filas; diferencias previas: ' + esc(j.resultado.diferenciasPrevias) + '</p>' : ''); }); }); });
+      $('#mtC').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_adminConsistencia', $('#mtA').value).then(function (r) { $('#mtRes').innerHTML = '<p>' + r.importaciones + ' importaciones · ' + r.observaciones + ' observaciones · ' + r.agregados + ' agregados</p>' + (r.problemas.length ? tbl(['Tipo', 'Importación', 'Mensaje'], r.problemas.map(function (p) { return '<tr>' + td(p.tipo) + td(p.importId || '', 1) + td(p.mensaje, 1) + '</tr>'; })) : '<div class="alert info">Sin problemas de consistencia.</div>'); }); }); });
+    }
+  }
+
+  /** Fechas y cobertura de ambos lados de la conciliación (v0.1.3). */
+  function coberturaHtml(info) {
+    var c = info && info.cobertura; if (!c) return '';
+    var lado = function (t, x) { return '<div><b>' + t + '</b> ' + esc(x.importId) + '<br>meses ' + esc(x.meses.join(',')) + ' · mes del reporte ' + esc(mesN(x.mesUltimo)) + '<br>corte ' + (x.corte ? esc(fmtF(x.corte)) + (x.corteCertificado ? '' : ' (no certificado)') : 'desconocido') + ' · recepción ' + (x.recepcion ? esc(fmtF(x.recepcion)) : 'desconocida') + ' · incorporado ' + esc(fmtF(x.incorporado)) + '</div>'; };
+    var dif = [];
+    if (c.soloBI.length) dif.push('solo en BI: ' + c.soloBI.map(mesN).join(', '));
+    if (c.soloTesoreria.length) dif.push('solo en Tesorería: ' + c.soloTesoreria.map(mesN).join(', '));
+    return '<div class="card small"><div class="grid g2">' + lado('Tesorería', c.tesoreria) + lado('Power BI', c.bi) + '</div>' + (info.motivo ? '<div class="muted" style="margin-top:6px">' + esc(info.motivo) + '</div>' : '') + (dif.length ? '<div style="margin-top:6px">Diferencias de cobertura: ' + esc(dif.join(' · ')) + '</div>' : '') + '</div>';
+  }
+  // ------------------------------------------------------------------ Importar histórico (lotes, solo Administrador)
+  var LT_EST = { INVENTARIADO: ['Inventariado', ''], OMITIDO: ['Omitido', ''], DUPLICADO: ['Duplicado', ''], PROCESANDO: ['Procesando', 'prov'], VALIDADO: ['Validado · elegible', 'ok'],
+    POR_CONFIRMAR: ['Por confirmar', 'prov'], REVISION: ['Requiere revisión', 'err'], ERROR: ['Error', 'err'], MODIFICADO: ['Modificado en Drive', 'err'], NO_ENCONTRADO: ['No encontrado', 'err'],
+    APROBANDO: ['Aprobando', 'prov'], APROBADO: ['Aprobado', 'of'], DESCARTADO: ['Descartado', ''], REVOCADO: ['Revocado', 'err'], CANCELADO: ['Cancelado', ''] };
+  var LT_ACTIVAS = ['INVENTARIANDO', 'VALIDANDO', 'PROCESANDO', 'APROBANDO'];
+  function ltBadge(e) { var x = LT_EST[e] || [e, '']; return '<span class="badge ' + x[1] + '">' + esc(x[0]) + '</span>'; }
+  function vLotes() {
+    var el = $('#v-lotes');
+    if (!el.getAttribute('data-ok')) {
+      el.setAttribute('data-ok', '1');
+      var y = new Date().getFullYear();
+      el.innerHTML = '<div class="view-head"><div><h2>Importar histórico</h2><p class="muted">Carga por lotes desde una carpeta autorizada de Drive: inventario recursivo, validación del contenido, confirmación de metadatos con evidencia y aprobación explícita. Descubrir un archivo no lo aprueba. Los archivos de entrada no se mueven, renombran ni eliminan.</p></div></div>' +
+        '<div class="grid g2"><div class="card"><h3>1 · Estructura de carpetas</h3><p class="small muted">Crea (sin duplicar) <span class="mono">Entrada/Historico/&lt;año&gt;/Tesoreria|PowerBI/&lt;MM_Mes&gt;</span>. El mes es el <b>periodo reportado</b>: un cierre de agosto recibido en septiembre va en <span class="mono">08_Agosto</span>.</p>' +
+        '<div class="form"><label class="f">Años (separados por coma)<input id="ltAnios" value="' + (y - 3) + ', ' + (y - 2) + ', ' + (y - 1) + ', ' + y + '"></label></div><div class="actions" style="margin-top:10px"><button class="btn dark" id="ltEstr">Crear estructura</button></div><div id="ltEstrRes" class="small" style="margin-top:8px"></div></div>' +
+        '<div class="card"><h3>2 · Nuevo lote</h3><p class="small muted">Pegue la URL o ID de la carpeta (p. ej. <span class="mono">Entrada/Historico</span> o un año). Debe estar dentro de una carpeta autorizada; no se siguen accesos directos.</p>' +
+        '<div class="form"><label class="f">Carpeta de Drive<input id="ltCarpeta" placeholder="https://drive.google.com/drive/folders/…"></label></div><div class="actions" style="margin-top:10px"><button class="btn pri" id="ltCrear">Inventariar carpeta</button></div></div></div>' +
+        '<div class="card"><div class="view-head" style="margin:0 0 8px"><h3>Lotes</h3><button class="btn sm" id="ltRef">Actualizar</button></div><div id="ltList">' + skel(3) + '</div></div><div id="ltDet"></div>';
+      $('#ltEstr').addEventListener('click', function () {
+        var b = this;
+        busy(b, function () {
+          var anios = $('#ltAnios').value.split(/[,\s]+/).filter(String).map(Number);
+          return api('api_loteEstructura', { anios: anios }).then(function (r) { $('#ltEstrRes').innerHTML = 'Estructura lista para ' + esc(r.anios.join(', ')) + ': ' + r.creadas + ' carpetas creadas, ' + r.existentes + ' ya existían. <a target="_blank" rel="noopener" href="' + esc(r.url) + '">Abrir en Drive</a>'; });
+        });
+      });
+      $('#ltCrear').addEventListener('click', function () {
+        var b = this;
+        busy(b, function () { return api('api_loteCrear', { carpeta: $('#ltCarpeta').value }).then(function (d) { toast('Lote ' + d.lote.id + ' creado: inventariando.', true); listarLotes(); renderLote(d); }); });
+      });
+      $('#ltRef').addEventListener('click', function () { var b = this; busy(b, listarLotes); });
+    }
+    listarLotes();
+    if (S.loteId) verLote(S.loteId);
+  }
+  function listarLotes() {
+    return api('api_loteListar').then(function (rows) {
+      $('#ltList').innerHTML = rows.length ? '<div class="table-wrap"><table class="t"><thead><tr><th>Lote</th><th>Carpeta</th><th>Fase</th><th>Archivos</th><th>Elegibles</th><th>Revisión</th><th>Aprobados</th><th>Progreso</th><th></th></tr></thead><tbody>' +
+        rows.map(function (l) { var c = l.contadores || {}; return '<tr><td class="l mono">' + esc(l.id) + '</td><td class="l">' + esc(l.carpeta) + '</td><td>' + esc(l.fase) + '</td><td>' + (c.archivos || 0) + '</td><td>' + (c.VALIDADO || 0) + '</td><td>' + ((c.REVISION || 0) + (c.POR_CONFIRMAR || 0)) + '</td><td>' + (c.APROBADO || 0) + '</td><td>' + (l.progreso || 0) + '%</td><td><button class="btn sm" data-lote="' + esc(l.id) + '">Abrir</button></td></tr>'; }).join('') +
+        '</tbody></table></div>' : '<div class="empty">Aún no hay lotes. Cree la estructura, coloque los archivos y luego inventaríe la carpeta.</div>';
+      $$('[data-lote]', $('#ltList')).forEach(function (b) { b.addEventListener('click', function () { verLote(b.getAttribute('data-lote')); }); });
+    }).catch(function (e) { $('#ltList').innerHTML = '<div class="alert">' + esc(e.mensaje) + '</div>'; });
+  }
+  function verLote(id) {
+    S.loteId = id; S.ltSeq = (S.ltSeq || 0) + 1;
+    $('#ltDet').innerHTML = '<div class="card">' + skel(6) + '</div>';
+    return api('api_loteDetalle', id).then(renderLote).catch(function (e) { $('#ltDet').innerHTML = '<div class="card"><div class="alert">' + esc(e.mensaje) + '</div></div>'; });
+  }
+  function ltPoll(d) {
+    clearTimeout(S.ltTimer);
+    if (S.vistaActual !== 'lotes' || S.loteId !== d.lote.id || LT_ACTIVAS.indexOf(d.lote.fase) < 0 || d.lote.estado === 'CANCELADO') return;
+    var seq = S.ltSeq;
+    S.ltTimer = setTimeout(function () {
+      api('api_loteAvanzar', d.lote.id).then(function (n) { if (seq === S.ltSeq && S.loteId === n.lote.id) renderLote(n); }).catch(function (e) { $('#ltAviso') && ($('#ltAviso').innerHTML = '<div class="alert">' + esc(e.mensaje) + ' — <button class="btn sm" id="ltReint">Reintentar</button></div>'); var r = $('#ltReint'); if (r) r.addEventListener('click', function () { verLote(d.lote.id); }); });
+    }, 1500);
+  }
+  function renderLote(d) {
+    S.loteId = d.lote.id; S.ltData = d;
+    var l = d.lote, c = l.contadores || {}, filtro = S.ltFiltro || '';
+    var chips = Object.keys(LT_EST).filter(function (k) { return c[k]; }).map(function (k) { return '<span class="chip' + (filtro === k ? ' on' : '') + '" data-f="' + k + '">' + esc(LT_EST[k][0]) + ' · ' + c[k] + '</span>'; }).join('');
+    var rows = d.archivos.filter(function (a) { return !filtro || a.estado === filtro; });
+    var activo = LT_ACTIVAS.indexOf(l.fase) >= 0 && l.estado !== 'CANCELADO';
+    var h = '<div class="card"><div class="view-head" style="margin:0 0 6px"><div><h3>Lote ' + esc(l.id) + ' · ' + esc(l.carpetaRaizNombre) + '</h3><div class="small muted">Administrador ' + esc(l.administrador) + ' · creado ' + esc(fmtF(l.creadoEn)) + (l.inventariadoEn ? ' · inventariado ' + esc(String(l.inventariadoEn).replace('T', ' ').slice(0, 16)) : '') + ' · ' + (c.archivos || 0) + ' archivos en ' + (c.carpetas || 0) + ' carpetas</div></div>' +
+      '<div><span class="badge ' + (l.estado === 'CANCELADO' ? 'err' : activo ? 'prov' : 'ok') + '">' + esc(l.fase) + '</span></div></div>' +
+      '<div class="progress" title="Archivos en estado final"><span style="width:' + (l.progreso || 0) + '%"></span></div>' + (d.trabajo ? '<div style="margin-top:6px">' + jobHtml(d.trabajo) + '</div>' : '') + (l.nota ? '<div class="alert info">' + esc(l.nota) + '</div>' : '') + '<div id="ltAviso"></div>' +
+      '<div class="chips" style="margin:10px 0">' + '<span class="chip' + (!filtro ? ' on' : '') + '" data-f="">Todos · ' + (c.archivos || 0) + '</span>' + chips + '</div>' +
+      '<div class="actions">' +
+      (c.INVENTARIADO ? '<button class="btn pri" id="ltVal">Validar ' + c.INVENTARIADO + ' archivo(s)</button>' : '') +
+      (c.POR_CONFIRMAR ? '<button class="btn" id="ltConf">Confirmar propuestas (' + c.POR_CONFIRMAR + ')</button>' : '') +
+      (c.VALIDADO && can('APROBAR_IMPORTACION') ? '<button class="btn dark" id="ltApr">Aprobar elegibles (' + c.VALIDADO + ')</button><button class="btn" id="ltAprSel">Aprobar seleccionados</button>' : '') +
+      ((c.MODIFICADO || c.ERROR || c.NO_ENCONTRADO) ? '<button class="btn" id="ltReval">Revalidar modificados / reintentar errores</button>' : '') +
+      '<button class="btn" id="ltAct">' + (activo ? 'Continuar' : 'Actualizar') + '</button><button class="btn" id="ltInv">Reinventariar</button><button class="btn" id="ltCsv">Descargar resumen (CSV)</button>' +
+      (l.estado === 'CANCELADO' ? '<button class="btn" id="ltRean">Reanudar lote</button>' : '<button class="btn" id="ltCanc">Cancelar lote</button>') + '</div></div>';
+    h += '<div class="card"><div class="small muted" style="margin-bottom:6px"><b>Fechas:</b> periodo de ingresos = meses cubiertos · mes del reporte = último mes cubierto · corte/emisión = fecha del documento · recepción = cuándo se recibió (desconocida en histórico; no se inventa) · incorporación = cuándo entró a esta plataforma. La fecha de modificación de Drive no se usa como emisión.</div>' +
+      (rows.length ? '<div class="table-wrap"><table class="t"><thead><tr><th><input type="checkbox" id="ltAll" aria-label="Seleccionar todos"></th><th class="l">Ruta / archivo</th><th class="l">Propuesto (carpeta / nombre)</th><th class="l">Contenido del archivo</th><th class="l">Corte</th><th class="l">Estado y observaciones</th><th></th></tr></thead><tbody>' +
+      rows.map(function (a) {
+        var p = a.propuesta || {}, x = a.detectado || {};
+        var obs = (a.errores || []).map(function (e) { return '<li class="' + (e.nivel === 'ERROR' ? 'e' : 'c') + '"><b>' + esc(e.codigo) + '</b>: ' + esc(e.mensaje) + '</li>'; }).join('') + (a.advertencias || []).map(function (e) { return '<li><b>' + esc(e.codigo) + '</b>: ' + esc(e.mensaje) + '</li>'; }).join('');
+        var n = (a.errores || []).length + (a.advertencias || []).length;
+        return '<tr><td><input type="checkbox" data-sel="' + esc(a.id) + '" aria-label="Seleccionar ' + esc(a.nombre) + '"></td><td class="l lt-a"><div class="small muted mono">' + esc(a.ruta || '/') + '</div>' + esc(a.nombre) + '</td>' +
+          '<td class="l small">' + esc([p.fuente, p.anio, p.mes ? mesN(p.mes) : ''].filter(Boolean).join(' · ') || '—') + (p.fechaNombre ? '<div class="muted">fecha en el nombre: ' + esc(fmtF(p.fechaNombre)) + '</div>' : '') + '</td>' +
+          '<td class="l small">' + (x.fuente ? esc(x.fuente + ' · ' + x.anio) + '<div class="muted">periodo: meses ' + esc((x.mesesCubiertos || []).join(',')) + '<br>mes del reporte: ' + esc(mesN(x.mesUltimo)) + '</div>' : '—') + '</td>' +
+          '<td class="l small">' + (a.corte ? esc(fmtF(a.corte)) + '<div class="muted">' + (x.fechaCorte ? (a.corteCertificado ? 'certificado' : 'no certificado') : 'propuesto, sin confirmar') + '</div>' : '—') + '</td>' +
+          '<td class="l small lt-e">' + ltBadge(a.estado) + (a.duplicadoDe ? '<div class="muted">de ' + esc(a.duplicadoDe) + '</div>' : '') + (a.motivo ? '<div>' + esc(a.motivo) + '</div>' : '') + (n ? '<details><summary>' + n + ' observación(es)</summary><ul class="note lt">' + obs + '</ul></details>' : '') + '</td>' +
+          '<td>' + (['VALIDADO', 'POR_CONFIRMAR', 'REVISION'].indexOf(a.estado) >= 0 ? '<button class="btn sm" data-edit="' + esc(a.id) + '">Revisar</button>' : '') + '</td></tr>';
+      }).join('') + '</tbody></table></div>' : '<div class="empty">' + (l.fase === 'INVENTARIANDO' ? 'Explorando la carpeta…' : 'Sin archivos con este filtro.') + '</div>') + '</div>';
+    $('#ltDet').innerHTML = h;
+    var box = $('#ltDet');
+    $$('[data-f]', box).forEach(function (ch) { ch.addEventListener('click', function () { S.ltFiltro = ch.getAttribute('data-f'); renderLote(S.ltData); }); });
+    var all = $('#ltAll'); if (all) all.addEventListener('change', function () { $$('[data-sel]', box).forEach(function (x) { x.checked = all.checked; }); });
+    var sel = function () { return $$('[data-sel]', box).filter(function (x) { return x.checked; }).map(function (x) { return x.getAttribute('data-sel'); }); };
+    var act = function (id, fn) { var b = $('#' + id); if (b) b.addEventListener('click', function () { busy(b, fn); }); };
+    act('ltVal', function () { return api('api_loteValidar', l.id).then(renderLote); });
+    act('ltAct', function () { return api(activo ? 'api_loteAvanzar' : 'api_loteDetalle', l.id).then(renderLote); });
+    act('ltInv', function () { return api('api_loteInventariar', l.id).then(renderLote); });
+    act('ltRean', function () { return api('api_loteReanudar', l.id).then(renderLote); });
+    act('ltReval', function () { var s = sel(); return api('api_loteRevalidar', l.id, { archivos: s.length ? s : null }).then(function (r) { toast(r.revalidados + ' archivo(s) listos para validar de nuevo' + (r.noAccesibles ? '; ' + r.noAccesibles + ' no accesible(s)' : '') + '.', true); renderLote(r); }); });
+    act('ltCsv', function () { return api('api_loteResumen', l.id).then(function (r) { var url = URL.createObjectURL(new Blob([r.csv], { type: 'text/csv;charset=utf-8' })); var a = document.createElement('a'); a.href = url; a.download = r.nombre; document.body.appendChild(a); a.click(); a.remove(); setTimeout(function () { URL.revokeObjectURL(url); }, 4000); }); });
+    act('ltCanc', function () {
+      modal('<h3>Cancelar lote ' + esc(l.id) + '</h3><p class="small">Se cancelan los trabajos pendientes que no hayan iniciado su commit. Las importaciones ya aprobadas se conservan. Podrá reanudar el lote.</p><label class="f">Motivo<input id="ltMot"></label><div class="actions"><button class="btn pri" id="ltCancOk">Cancelar lote</button><button class="btn" data-close>Volver</button></div>');
+      $('#ltCancOk').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_loteCancelar', l.id, $('#ltMot').value).then(function (r) { closeModal(); toast('Lote cancelado.', true); renderLote(r); }); }); });
+    });
+    act('ltConf', function () {
+      var s = sel(), n = s.length ? d.archivos.filter(function (a) { return s.indexOf(a.id) >= 0 && a.estado === 'POR_CONFIRMAR'; }).length : c.POR_CONFIRMAR;
+      modal('<h3>Confirmar propuestas</h3><p class="small">Se confirmarán ' + n + ' archivo(s) <b>Por confirmar</b>: el corte propuesto por el nombre (queda como <b>no certificado</b>) y/o los metadatos detectados en el contenido. Indique la evidencia (p. ej., "Cortes según nombres de archivo de Power BI; correo de Tesorería del …").</p><label class="f">Evidencia<textarea id="ltEv" rows="3"></textarea></label><div class="actions"><button class="btn pri" id="ltConfOk">Confirmar</button><button class="btn" data-close>Volver</button></div>');
+      $('#ltConfOk').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_loteConfirmar', l.id, { archivos: s.length ? s : null, evidencia: $('#ltEv').value }).then(function (r) { closeModal(); toast(r.confirmados + ' archivo(s) confirmados.', true); renderLote(r); }); }); });
+    });
+    var aprobar = function (ids) {
+      var n = ids ? d.archivos.filter(function (a) { return ids.indexOf(a.id) >= 0 && a.estado === 'VALIDADO'; }).length : c.VALIDADO;
+      if (!n) return toast('No hay archivos elegibles (Validado) en la selección.');
+      modal('<h3>Aprobar ' + n + ' archivo(s)</h3><p class="small">Cada archivo se escribe y activa con su propio commit (cola de trabajos). Las versiones vigentes se recalculan; nada se suma entre fotografías BI del mismo mes. Para continuar escriba <b class="mono">APROBAR ' + n + '</b>.</p><label class="f">Confirmación<input id="ltAprTxt" autocomplete="off"></label><div class="actions"><button class="btn dark" id="ltAprOk">Aprobar</button><button class="btn" data-close>Volver</button></div>');
+      $('#ltAprOk').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_loteAprobar', l.id, { todos: !ids, archivos: ids || [], confirmacion: $('#ltAprTxt').value }).then(function (r) { closeModal(); toast(r.encolados + ' aprobación(es) encoladas.', true); renderLote(r); }); }); });
+    };
+    act('ltApr', function () { aprobar(null); });
+    act('ltAprSel', function () { var s = sel(); if (!s.length) return toast('Seleccione archivos.'); aprobar(s); });
+    $$('[data-edit]', box).forEach(function (b) { b.addEventListener('click', function () { editarArchivoLote(l.id, d.archivos.filter(function (a) { return a.id === b.getAttribute('data-edit'); })[0]); }); });
+    ltPoll(d);
+  }
+  function editarArchivoLote(loteId, a) {
+    var x = a.detectado || {}, p = a.propuesta || {}, cods = (a.errores || []).map(function (e) { return e.codigo; });
+    var chk = function (id, txt, show) { return show ? '<label class="small"><input type="checkbox" id="' + id + '"> ' + txt + '</label><br>' : ''; };
+    modal('<h3>Revisar ' + esc(a.nombre) + '</h3><div class="small muted">' + esc(a.ruta) + '</div>' +
+      '<ul class="note lt">' + (a.errores || []).map(function (e) { return '<li class="' + (e.nivel === 'ERROR' ? 'e' : 'c') + '"><b>' + esc(e.codigo) + '</b>: ' + esc(e.mensaje) + '</li>'; }).join('') + '</ul>' +
+      '<div class="grid g2 small"><div><b>Propuesto</b><br>' + esc([p.fuente, p.anio, p.mes ? mesN(p.mes) : ''].filter(Boolean).join(' · ') || '—') + (p.fechaNombre ? '<br>fecha en el nombre: ' + esc(fmtF(p.fechaNombre)) : '') + '</div>' +
+      '<div><b>Contenido</b><br>' + esc((x.fuente || '?') + ' · ' + (x.anio || '?')) + '<br>periodo: meses ' + esc((x.mesesCubiertos || []).join(',')) + ' · mes del reporte ' + esc(mesN(x.mesUltimo)) + '<br>incorporado: ' + esc(fmtF(x.incorporadoEn)) + '</div></div>' +
+      '<div class="form" style="margin-top:8px">' +
+      (x.fuente === 'POWERBI' ? '<label class="f">Fecha de corte<input type="date" id="emCorte" value="' + esc(x.fechaCorte || p.fechaNombre || '') + '"></label>' : '') +
+      '<label class="f">Recepción (si consta)<input type="date" id="emRec" value="' + esc(x.fechaRecepcion || '') + '"></label><label class="f">Emisión (si consta)<input type="date" id="emEmi" value="' + esc(x.fechaEmision || '') + '"></label></div><div style="margin-top:6px">' +
+      chk('emCert', 'El corte está certificado por un documento', x.fuente === 'POWERBI') +
+      chk('emNoCert', 'Aceptar corte NO certificado (desconocido)', cods.indexOf('CORTE_DESCONOCIDO') >= 0) +
+      chk('emCont', 'El contenido es correcto: la carpeta/nombre estaban mal ubicados', cods.some(function (k) { return /DISCREPANTE/.test(k); })) +
+      chk('emMismo', 'Son versiones distintas legítimas con el mismo corte', cods.indexOf('MISMO_CORTE') >= 0) +
+      chk('emConfC', 'Confirmo los metadatos detectados en el contenido', cods.indexOf('SIN_ESTRUCTURA') >= 0) +
+      '</div><label class="f">Evidencia (obligatoria)<textarea id="emEv" rows="2"></textarea></label><div id="emPrev"></div>' +
+      '<div class="actions"><button class="btn pri" id="emOk">Guardar</button>' + (a.importId ? '<button class="btn" id="emVer">Ver previsualización</button>' : '') + '<button class="btn" id="emDesc">Descartar archivo</button><button class="btn" data-close>Cerrar</button></div>');
+    var val = function (id) { var e = $('#' + id); return e ? (e.type === 'checkbox' ? e.checked : e.value) : undefined; };
+    $('#emOk').addEventListener('click', function () {
+      var b = this, m = { evidencia: val('emEv') };
+      if (val('emCorte') !== undefined && val('emCorte') && val('emCorte') !== (x.fechaCorte || '')) m.fechaCorte = val('emCorte');
+      if (x.fuente === 'POWERBI' && (m.fechaCorte || x.fechaCorte)) m.corteCertificado = !!val('emCert');
+      if (val('emRec') !== (x.fechaRecepcion || '')) m.fechaRecepcion = val('emRec');
+      if (val('emEmi') !== (x.fechaEmision || '')) m.fechaEmision = val('emEmi');
+      ['emNoCert:aceptarCorteNoCertificado', 'emCont:aceptarContenido', 'emMismo:aceptarMismoCorte', 'emConfC:contenidoConfirmado'].forEach(function (s) { var k = s.split(':'); if (val(k[0])) m[k[1]] = true; });
+      busy(b, function () { return api('api_loteMetadatos', loteId, a.id, m).then(function (r) { closeModal(); toast('Metadatos registrados con su evidencia.', true); renderLote(r); }); });
+    });
+    $('#emDesc').addEventListener('click', function () { var b = this; busy(b, function () { return api('api_loteMetadatos', loteId, a.id, { descartar: true, evidencia: val('emEv') }).then(function (r) { closeModal(); toast('Archivo descartado (el original se conserva).', true); renderLote(r); }); }); });
+    var vb = $('#emVer'); if (vb) vb.addEventListener('click', function () { verPreview(a.importId, $('#emPrev')); });
+  }
+
+  var VIEWS = { inicio: vInicio, armar: vArmar, cargar: vCargar, lotes: vLotes, historico: vHistorico, conciliacion: vConciliacion, reportes: vReportes, admin: vAdmin };
+
+  // ------------------------------------------------------------------ arranque
+  function applyBoot(b) {
+    S.boot = b; S.perm = b.usuario.permisos;
+    $('#uName').textContent = b.usuario.nombre || b.usuario.email; $('#uRol').textContent = ROL_N[b.usuario.rol] || b.usuario.rol;
+    $$('#nav button[data-perm]').forEach(function (x) { x.classList.toggle('hidden', !can(x.getAttribute('data-perm'))); });
+  }
+  $('#v-inicio').innerHTML = '<div class="card">' + skel(8) + '</div>';
+  api('api_bootstrap').then(function (b) { applyBoot(b); show('inicio'); }).catch(function (e) { $('#v-inicio').innerHTML = '<div class="card"><div class="alert">' + esc(e.mensaje) + '</div></div>'; });
+})();
+</script>

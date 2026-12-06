@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&family=Montserrat:wght@700&display=swap" rel="stylesheet">
+  <style>
+    body{margin:0;font-family:Inter,Arial,sans-serif;background:#1A1E23;color:#1A1E23;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box}
+    .c{background:#fff;border-radius:14px;max-width:440px;width:100%;padding:28px;text-align:center;border-top:4px solid #FF6B3D}
+    img{width:120px;height:auto}
+    h1{font-family:Montserrat,Arial;font-size:20px;margin:14px 0 6px}
+    p{color:#5B616B;font-size:14px}
+    a.b{display:inline-block;margin-top:10px;background:#FF6B3D;color:#1A1E23;font-weight:700;text-decoration:none;padding:12px 18px;border-radius:8px}
+    a.b:hover{background:#E85A30}
+    .m{font-size:12px;color:#5B616B;background:#ECEFF2;border-radius:6px;padding:6px 8px;margin-top:14px}
+  </style>
+</head>
+<body>
+  <div class="c">
+    <img src="<?!= logo ?>" alt="Institución demo">
+    <h1>Control de Ingresos MSPS</h1>
+    <p>Para ingresar, verifique su identidad con su cuenta de Google autorizada.</p>
+    <? if (identidadUrl) { ?>
+      <a class="b" href="<?= identidadUrl ?>" target="_top">Verificar identidad con Google</a>
+    <? } else { ?>
+      <p><b>El servicio de identidad no está configurado.</b> El Administrador debe ejecutar <code>configurarIdentidad()</code>.</p>
+    <? } ?>
+    <? if (motivo) { ?><div class="m">Detalle: <?= motivo ?></div><? } ?>
+  </div>
+</body>
+</html>

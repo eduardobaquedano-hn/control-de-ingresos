@@ -1,0 +1,6 @@
+.env
+.env.*
+.clasp*
+node_modules/
+*.log
+

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Montserrat:wght@600;700&display=swap" rel="stylesheet">
+  <?!= include_('Estilos'); ?>
+</head>
+<body>
+  <header class="topbar">
+    <div class="in">
+      <div class="brand">
+        <div class="tile"><img src="<?!= logo ?>" alt="Institución demo"></div>
+        <div><div class="t1">Control de Ingresos MSPS</div><div class="t2">MegaPlatinum / Institución demo · Proyecto demo</div></div>
+      </div>
+      <button class="menu-btn" id="menuBtn" aria-label="Abrir menú">☰ Menú</button>
+      <nav class="nav" id="nav" aria-label="Secciones">
+        <button data-v="inicio">Inicio</button>
+        <button data-v="armar">Armar dashboard</button>
+        <button data-v="cargar" data-perm="IMPORTAR">Cargar reportes</button>
+        <button data-v="lotes" data-perm="IMPORTAR">Importar histórico</button>
+        <button data-v="historico" data-perm="VER_HISTORICO">Histórico de fuentes</button>
+        <button data-v="conciliacion" data-perm="VER_CONCILIACION">Conciliación</button>
+        <button data-v="reportes" data-perm="EXPORTAR">Reportes y descargas</button>
+        <button data-v="admin" data-perm="ADMINISTRAR">Administración</button>
+      </nav>
+      <div class="user"><span id="uName"></span><span class="rol" id="uRol"></span><button id="btnSalir">Salir</button></div>
+    </div>
+  </header>
+  <main id="app">
+    <section id="v-inicio" class="view"></section>
+    <section id="v-armar" class="view hidden"></section>
+    <section id="v-cargar" class="view hidden"></section>
+    <section id="v-lotes" class="view hidden"></section>
+    <section id="v-historico" class="view hidden"></section>
+    <section id="v-conciliacion" class="view hidden"></section>
+    <section id="v-reportes" class="view hidden"></section>
+    <section id="v-admin" class="view hidden"></section>
+  </main>
+  <div id="toast" role="status" aria-live="polite"></div>
+  <div id="modal" role="dialog" aria-modal="true"><div class="box" id="modalBox"></div></div>
+  <script>window.BOOT = <?!= boot ?>;</script>
+  <?!= include_('App_js'); ?>
+</body>
+</html>
